@@ -2,6 +2,7 @@
 """Installed demo startup: trusted arm reference -> gripper initialization -> Home."""
 import argparse
 import json
+import math
 import signal
 import sys
 import time
@@ -9,7 +10,7 @@ from pathlib import Path
 
 import rclpy
 import yaml
-from chess_robot_interface.srv import RestoreCheckpoint
+from chess_robot_interface.srv import InitializeReference, RestoreCheckpoint
 from chess_robot_tasks.ros_io import RealIO,GetParameters,MoveGripper,convert,position,stamp,write
 
 
@@ -127,8 +128,62 @@ def initialize_gripper(io):
     stage(io,'GRIPPER_INITIALIZED')
 
 
-def prepare_devices(io, attested):
-    restore_arm_reference(io,attested)
+def home_error(joints, target):
+    if len(joints) != 6 or len(target) != 6 or not all(math.isfinite(x) for x in (*joints,*target)):
+        raise ValueError('Home 需要六轴有效角度')
+    return max(abs(a-b) for a,b in zip(joints,target))
+
+
+def force_row_home(io):
+    from chess_robot_tasks import dev_site
+    stage(io,'FORCE_HOME_PRECHECK')
+    reference = yaml.safe_load(Path(dev_site.DEV_TWIST_REFERENCE).read_text())['chess_robot_arm']['ros__parameters']['reference']['joint_positions_rad']
+    tolerance = io.demo['home_joint_tolerance_rad']
+    if home_error(io.home_joints,reference) > tolerance:
+        raise RuntimeError('当前 Home 与开发零扭标定不匹配，无法用于本模式')
+    io.read_gripper_policy()
+    def inspect_start():
+        state = wait_stationary_for_recovery(io)
+        joints = list(io.joint[stamp(state)].position)
+        grip = fresh_gripper(io)
+        if state.phase == 'FAULT' or grip.object_detected or grip.object_dropped:
+            raise RuntimeError('停机故障、持物或掉落须先现场处理')
+        move_needed = home_error(joints,io.home_joints) > tolerance
+        io.report['force_home'] = dict(start_joints_rad=joints,start_mode=state.controller_mode,
+                                       previous_reference_valid=state.reference_valid,
+                                       previous_total_twist_rad=state.total_twist_rad,
+                                       direct_move_needed=move_needed,operator_supervised=True)
+        stage(io,'FORCE_CONTROLLER_HOME',direct_move_needed=move_needed)
+        return move_needed
+    dev_site.direct_row_home(io.out.resolve(),inspect_start,io.spin)
+    io.arm.clear()
+    io.joint.clear()
+    state = wait_stationary_for_recovery(io)
+    measured = list(io.joint[stamp(state)].position)
+    error = home_error(measured,io.home_joints)
+    if state.controller_mode != 5 or error > tolerance or home_error(measured,reference) > tolerance:
+        raise RuntimeError(f'直接回程后反馈不能确认正式 Home，最大关节偏差 {error:.6f} rad')
+    stage(io,'INITIALIZE_AT_VERIFIED_HOME',max_joint_error_rad=error)
+    client = io.n.create_client(InitializeReference,'/arm/initialize_reference')
+    try:
+        if not client.wait_for_service(timeout_sec=5):
+            raise RuntimeError('新参考初始化服务未就绪')
+        reply = io.wait(client.call_async(InitializeReference.Request()),8)
+        if not reply.success:
+            raise RuntimeError('Home 参考初始化失败：'+reply.detail)
+    finally:
+        io.n.destroy_client(client)
+    wait_checkpoint_saved(io)
+    io.report['force_home'].update(home_joints_rad=measured,max_joint_error_rad=error,
+                                   initialized=True,durable_checkpoint=True)
+    stage(io,'FORCE_HOME_REFERENCE_READY',max_joint_error_rad=error)
+
+
+def prepare_devices(io, attested, force=False):
+    if force:
+        force_row_home(io)
+    else:
+        restore_arm_reference(io,attested)
     stage(io,'VERIFY_ARM_READY')
     io.stopped()
     io.check_parameters()
@@ -180,9 +235,12 @@ def wait_checkpoint_saved(io):
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('mode',choices=('prepare','before-restart','vertical'))
+    parser.add_argument('--force',action='store_true',help='由开发版 row 监督执行独立回程并重建参考')
     parser.add_argument('--no-unobserved-motion',action='store_true',
                         help='确认停机或断电期间没有手动拖动、碰撞等未观测运动')
     args=parser.parse_args()
+    if args.force and args.mode!='prepare':
+        parser.error('--force is only supported by row preparation')
     config=json.loads(Path('config/pick/demo.row.live.json').read_text())
     out=Path('runs')/('demo_startup_'+str(time.time_ns()));out.mkdir()
     rclpy.init();io=RealIO(config,out,'User launched automatic demo preparation; empty gripper and hands clear')
@@ -190,7 +248,7 @@ def main():
     signal.signal(signal.SIGTERM,lambda *_:setattr(io,'abort',True))
     code=0
     try:
-        prepare_devices(io,args.no_unobserved_motion)
+        prepare_devices(io,args.no_unobserved_motion,args.force)
         if args.mode=='before-restart':
             wait_checkpoint_saved(io)
             stage(io,'READY_FOR_CONTROLLED_RESTART')

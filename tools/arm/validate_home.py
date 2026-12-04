@@ -7,7 +7,7 @@ from pathlib import Path
 import yaml
 
 
-def validate(root):
+def validate(root, reference_file='config/arm/twist_reference.yaml'):
     root = Path(root).resolve()
     canonical = root / 'config/arm/home.yaml'
     if (canonical.parent / '.home_update_pending').exists():
@@ -29,7 +29,7 @@ def validate(root):
         if any(not lo <= q <= hi for q, lo, hi in zip(value, lower, upper)):
             raise ValueError('Home/reference outside pinned joint limits')
     joints(home['joint_positions_rad'])
-    reference = load(root / 'config/arm/twist_reference.yaml', 'reference')['joint_positions_rad']
+    reference = load(root / reference_file, 'reference')['joint_positions_rad']
     joints(reference)
     metadata = json.loads((canonical.parent / 'home_reference.json').read_text())
     if metadata.get('source') != 'operator_stationary_feedback_capture' or metadata.get('capture_frames', 0) < 2:
@@ -42,8 +42,9 @@ def validate(root):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--root', type=Path, default=Path(__file__).resolve().parents[2])
+    parser.add_argument('--reference', default='config/arm/twist_reference.yaml')
     args = parser.parse_args()
     try:
-        print(json.dumps(validate(args.root)))
+        print(json.dumps(validate(args.root, args.reference)))
     except (ValueError, KeyError, OSError, TypeError) as exc:
         parser.exit(2, str(exc) + '\n')

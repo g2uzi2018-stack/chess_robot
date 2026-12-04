@@ -3,6 +3,7 @@ import copy
 import hashlib
 import json
 import math
+import os
 import uuid
 import struct
 from pathlib import Path
@@ -168,25 +169,37 @@ class AuditEpoch:
                     reported_velocity_max_rad_s=self.reported_velocity_max_rad_s,
                     differenced_velocity_max_rad_s=self.differenced_velocity_max_rad_s)
 
+    def _reset_epoch(self):
+        self.token=uuid.uuid4().hex;self.epoch_start_ns=0
+        self.controller=None;self.host=0;self.ok=False;self.q=None
+        self.mode=None;self.controller_interval_s=None
+        self.reported_velocity_max_rad_s=None;self.differenced_velocity_max_rad_s=None
+
     def poll(self,now):
         try:
             stat=self.path.stat()
             if self.stream is None:
                 self.stream=self.path.open('rb')
                 self.stream.seek(max(0,(stat.st_size//1448-1)*1448))
-            elif stat.st_ino==__import__('os').fstat(self.stream.fileno()).st_ino and stat.st_size<self.stream.tell():
-                self.stream.seek(0);self.token=uuid.uuid4().hex;self.epoch_start_ns=0;self.controller=None;self.ok=False
-            # Drain old descriptor and then follow the new path, at most twice.
+            elif stat.st_ino==os.fstat(self.stream.fileno()).st_ino and stat.st_size<self.stream.tell():
+                self.stream.seek(0);self._reset_epoch()
+            # Drain old descriptor across polls within the 512-record per-poll budget before switching inodes.
+            remaining=512
             for _ in range(2):
-                for _ in range(512):
+                while remaining>0:
                     pos=self.stream.tell();raw=self.stream.read(1448)
                     if len(raw)!=1448:self.stream.seek(pos);break
+                    remaining-=1
                     host=struct.unpack_from('<q',raw)[0];frame=memoryview(raw)[8:]
                     if struct.unpack_from('<H',frame)[0]!=1440 or struct.unpack_from('<Q',frame,48)[0]!=0x0123456789ABCDEF:
                         raise ValueError('invalid existing feedback audit framing')
                     controller=struct.unpack_from('<Q',frame,32)[0]
-                    if self.controller is not None and (controller<self.controller or host-self.host>2e9 or host<self.host):
+                    rewound=self.controller is not None and controller<self.controller
+                    if self.controller is not None and (rewound or host-self.host>2e9 or host<self.host):
                         self.token=uuid.uuid4().hex;self.epoch_start_ns=host
+                    if rewound:
+                        # Clear prior differencing baseline only on a genuine controller-clock restart.
+                        self.controller=None;self.q=None
                     if not self.epoch_start_ns:self.epoch_start_ns=host
                     if controller==self.controller:continue
                     previous_q=self.q;previous_controller=self.controller
@@ -208,8 +221,12 @@ class AuditEpoch:
                     if self.ok and not good:
                         self.token=uuid.uuid4().hex;self.epoch_start_ns=host
                     self.ok=bool(good)
-                if self.path.stat().st_ino==__import__('os').fstat(self.stream.fileno()).st_ino:break
-                self.stream.close();self.stream=self.path.open('rb')
+                fd_stat=os.fstat(self.stream.fileno())
+                if fd_stat.st_size-self.stream.tell()>=1448:break
+                if self.path.stat().st_ino==fd_stat.st_ino:break
+                next_stream=self.path.open('rb')
+                self.stream.close()
+                self.stream=next_stream
             self.read_error=None
             status=self.qualification(now)
             self.reason=status['reason']

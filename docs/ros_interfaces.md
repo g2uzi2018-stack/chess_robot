@@ -31,6 +31,7 @@
 | `/arm/state` | Topic / msg/ArmState | arm → scene、任务、panel、handeye | 实测状态、TCP、历史资格和故障；按配置频率发布 |
 | `/arm/joint_states` | Topic / sensor_msgs/msg/JointState | arm → scene、任务、panel、handeye、叠加 | 实测关节，位置 rad、速度 rad/s；按 name 对齐，不能猜数组顺序 |
 | `/arm/move` | Action / action/MoveArm | arm → 扫描、抓放、handeye | 支持规划/执行；按结果和实测终点判断完成；取消回执不是物理停稳 |
+| `/arm/move_guarded` | Action / action/MoveArmGuarded | arm → 启用守卫执行选项的抓放任务 | 与既有运动共用任务许可、碰撞及绕转检查。发点前用机械臂模型检查即将执行的轨迹高度或走廊，拒绝时返回空轨迹和未执行状态。实时持物与高度由任务端继续监控。 |
 | `/arm/move_joints` | Action / action/MoveJoints | arm → panel | 关节目标，沿用驱动的参考、执行和故障条件 |
 | `/arm/confirm_grasp` | Service / srv/ConfirmGrasp | arm → 需要夹持确认的客户端 | 对当前待确认操作提交匹配的抓取结果 |
 | `/arm/initialize_reference` | Service / srv/InitializeReference | arm → 参考建立操作 | 显式建立参考，不是日常更新 Home |

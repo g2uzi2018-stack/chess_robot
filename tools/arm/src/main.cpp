@@ -25,7 +25,7 @@ Args parse(int argc, char **argv) {
         "expected prepare | home | capture-home; use --help");
   Args a;
   a.operation = argv[1];
-  const std::set<std::string> flags{"--apply", "--request-tcp", "--execute",
+  const std::set<std::string> flags{"--apply", "--request-tcp", "--no-clear", "--execute",
                                     "--help"};
   const std::set<std::string> values{
       "--config",    "--ip",         "--dashboard-port", "--feedback-port",
@@ -48,6 +48,8 @@ Args parse(int argc, char **argv) {
     throw std::runtime_error("use --execute for Home motion");
   if (a.flags.count("--request-tcp") && a.operation != "prepare")
     throw std::runtime_error("--request-tcp is only for prepare");
+  if (a.flags.count("--no-clear") && a.operation != "prepare")
+    throw std::runtime_error("--no-clear is only for prepare");
   return a;
 }
 std::string value(const Args &a, const std::string &key,
@@ -69,7 +71,7 @@ void help() {
   std::cout
       << "Independent C++ Dobot V4 maintenance tools; no ROS or business "
          "libraries.\n"
-      << "prepare --config FILE [--request-tcp] [--apply]\n"
+      << "prepare --config FILE [--request-tcp] [--no-clear] [--apply]\n"
       << "home --config FILE --home-file YAML [--execute]\n"
       << "capture-home --config FILE --home-file YAML --output-dir NEW_DIR "
          "[--apply]\n"
@@ -191,7 +193,7 @@ int main(int argc, char **argv) {
           },
           query);
       std::cout << admin.prepare(a.flags.count("--request-tcp"),
-                                 a.flags.count("--apply"))
+                                 a.flags.count("--apply"), !a.flags.count("--no-clear"))
                 << '\n';
       return 0;
     }

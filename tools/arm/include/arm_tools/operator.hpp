@@ -63,7 +63,7 @@ class Administrator {
 
 public:
   Administrator(Settings, Reader, Query);
-  std::string prepare(bool request_tcp, bool apply);
+  std::string prepare(bool request_tcp, bool apply, bool clear_errors = true);
 };
 Capture collect(const Settings &, Reader,
                 const std::filesystem::path &directory,

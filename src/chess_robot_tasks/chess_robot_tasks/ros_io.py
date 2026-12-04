@@ -6,6 +6,7 @@ import signal
 import sys
 import time
 import uuid
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
@@ -19,23 +20,45 @@ from chess_robot_interface.action import MoveArm, MoveGripper
 from chess_robot_interface.msg import GripperState
 from rosidl_runtime_py.convert import message_to_ordereddict as convert
 
-from chess_robot_tasks.scan_controller import Controller, write, stamp, position
+from chess_robot_tasks.scan_controller import Controller, write, stamp, position, STATIONARY_SPEED_RAD_S
+
+
+class DirectRowPathRejected(RuntimeError):
+    """A geometric rejection proved that the direct arm path was never sent."""
+
+
+def direct_row_path_rejected(result):
+    geometric_reasons = (
+        'joint bound violation', 'geometric twist limit', 'IK outside joint bounds',
+        'guard joint limit margin', 'commissioning Home envelope', 'guard singularity threshold',
+        'guard table clearance', 'guard self clearance', 'TCP outside configured workspace',
+        'grasp axis is not downward',
+    )
+    return (result.code==MoveArm.Result.PLANNING_FAILED and result.final_tcp_valid and
+            result.detail.removeprefix('no checked pregrasp candidate: ') in geometric_reasons)
+
+
+def detection_box(detection):
+    box=detection.get('box_xyxy')
+    if box is None:
+        outline=detection.get('mask_outline_xy')
+        if not outline:return None
+        box=[min(p[0] for p in outline),min(p[1] for p in outline),
+             max(p[0] for p in outline),max(p[1] for p in outline)]
+    return box
 
 
 def detection_overlaps_roi(detection, roi):
     """Unknown geometry may be ignored only with image bounds outside the slot."""
-    box=detection.get('box_xyxy')
-    if box is None:
-        outline=detection.get('mask_outline_xy')
-        if not outline:return True
-        box=[min(p[0] for p in outline),min(p[1] for p in outline),
-             max(p[0] for p in outline),max(p[1] for p in outline)]
+    box=detection_box(detection)
+    if box is None:return True
     if len(box)!=4 or not all(math.isfinite(x) for x in box) or box[0]>=box[2] or box[1]>=box[3]:
         return True
     return not (box[2]<roi[0] or box[0]>roi[2] or box[3]<roi[1] or box[1]>roi[3])
 
 
-def finger_neighbor_envelope(guard, orientation, piece_radius, clearance, position_tolerance, orientation_tolerance=0.):
+def finger_neighbor_envelope(guard, orientation, piece_radius, clearance, position_tolerance, orientation_tolerance=0.,
+                             include_footprint=False, obstacle_top_relative_tcp_m=None, tcp_position_tolerance_m=None):
     """Project both complete open/close union hulls, retaining the radial margin."""
     expected={'left_finger_assembly_21_state_union','right_finger_assembly_21_state_union'}
     fingers=[h for h in guard['hulls'] if h.get('role')=='finger_assembly']
@@ -55,10 +78,48 @@ def finger_neighbor_envelope(guard, orientation, piece_radius, clearance, positi
     if margin<2*position_tolerance:
         raise ValueError('configured radial neighbor clearance lacks two position-tolerance margins')
     padding=piece_radius+margin+angular
-    return dict(lower_xy_m=(world[:,:2].min(0)-padding).tolist(),
+    envelope=dict(lower_xy_m=(world[:,:2].min(0)-padding).tolist(),
                 upper_xy_m=(world[:,:2].max(0)+padding).tolist(),
                 finger_radial_bound_m=radial,position_margin_m=margin,rotation_margin_m=angular,
                 outer_radius_m=clearance,piece_radius_m=piece_radius)
+    if include_footprint:
+        import cv2
+        # 图像外框已经包含邻子半径。保留全部夹指顶点、目标棋子和原平移/旋转余量。
+        signs=np.array([[-1.,-1.],[-1.,1.],[1.,-1.],[1.,1.]])
+        xy=np.vstack([world[:,:2],signs*piece_radius])
+        padded=(xy[:,None,:]+signs*(margin+angular)).reshape(-1,2)
+        envelope['footprint_xy_m']=cv2.convexHull(padded.astype(np.float32)).reshape(-1,2).tolist()
+        if obstacle_top_relative_tcp_m is not None:
+            # 垂直下降/抬起时，接触端点是工具最低处。截取可能与邻子顶高相交的
+            # 完整凸体，必须包含切面与边的交点，单纯删掉高顶点会低估扫掠范围。
+            from scipy.spatial import ConvexHull
+            bodies = np.split(world, [len(fingers[0]['vertices'])])
+            edges = []
+            for body in bodies:
+                faces = ConvexHull(body).simplices
+                edges.append((body[faces].reshape(-1, 3), body[np.roll(faces, 1, axis=1)].reshape(-1, 3)))
+            def section(top, target):
+                if tcp_position_tolerance_m is None or tcp_position_tolerance_m <= 0:
+                    raise ValueError("接触端点需要机械臂现场位置容差")
+                cap = top + position_tolerance + tcp_position_tolerance_m + angular
+                contact = [signs * piece_radius] if target else []
+                for body, (start, end) in zip(bodies, edges):
+                    contact.append(body[body[:, 2] <= cap, :2])
+                    cross = ((start[:, 2] < cap) & (end[:, 2] > cap)) | ((end[:, 2] < cap) & (start[:, 2] > cap))
+                    a, b = start[cross], end[cross]
+                    t = (cap - a[:, 2]) / (b[:, 2] - a[:, 2])
+                    contact.append(a[:, :2] + t[:, None] * (b[:, :2] - a[:, :2]))
+                vertices = np.vstack(contact)
+                if not len(vertices):
+                    return []
+                padded = vertices[:, None, :] + signs * (margin + angular)
+                return cv2.convexHull(padded.reshape(-1, 2).astype(np.float32)).reshape(-1, 2).tolist()
+            envelope['contact_footprint_xy_m'] = section(obstacle_top_relative_tcp_m, True)
+            # 观测高度向上取整并保留端点误差；每段只投影实际可能触及该高度的部分。
+            envelope['depth_sections'] = [(h, section(h, False)) for h in (-.010, -.009, -.008, -.007, -.006, -.005, -.004, -.003, -.002, 0., .002, .004, .008, .016, .032, .064, .128)]
+            envelope['obstacle_top_relative_tcp_m'] = obstacle_top_relative_tcp_m
+
+    return envelope
 
 
 def recent_clear_neighbor(detection, stamp_ns, recent, slot, clearance):
@@ -80,6 +141,13 @@ def recent_clear_neighbor(detection, stamp_ns, recent, slot, clearance):
     return matches[0] if len(matches)==1 else None
 
 
+@lru_cache(maxsize=4)
+def parsed_handeye(content):
+    transform=np.array(yaml.load(content,Loader=getattr(yaml,'CSafeLoader',yaml.SafeLoader))['flange_T_camera'])
+    transform.flags.writeable=False
+    return transform
+
+
 class PlanInspector(Controller):
     def __init__(self, config, out):
         scan_config = json.loads(Path(config['scan_config']).read_text())
@@ -94,6 +162,9 @@ class PlanInspector(Controller):
         self.latest_scene=self.scene[-1]
 
     def receive_gripper(self, msg):
+        armed=getattr(self,'scan_empty_since_ns',None)
+        if armed is not None and stamp(msg)>=armed and (msg.object_dropped or msg.object_detected):
+            self.scan_grip_fault=(stamp(msg),bool(msg.object_dropped),bool(msg.object_detected))
         if self.gripper is None or stamp(msg) >= stamp(self.gripper):
             self.gripper = msg
 
@@ -158,6 +229,7 @@ class RealIO(PlanInspector):
         self.report.update(schema='xiangqi_pick_stack_run/v2', execute=True,
                            authorization=authorization, gripper_actions=[], confirmations=[],demo_config=config)
         self.grip_client = ActionClient(self.n, MoveGripper, '/gripper/command')
+        self.guarded_client = self.guarded_move = None
         self.grip_pending = self.grip_goal = self.grip_terminal = None
         self.held = False
         self.prechecked = False
@@ -180,6 +252,18 @@ class RealIO(PlanInspector):
         history_start_ns=(self.stationary_history_after_ns
                           if self.demo.get('business_mode')=='row' else None)
         return super().stopped(timeout,check_abort,history_start_ns=history_start_ns)
+
+    def connect_guarded_moves(self):
+        if 'guarded-moves' not in self.demo.get('row_speedups', []):
+            return
+        try:
+            from chess_robot_interface.action import MoveArmGuarded
+        except ImportError as error:
+            raise RuntimeError('guarded-moves requires the installed MoveArmGuarded interface') from error
+        self.guarded_move = MoveArmGuarded
+        self.guarded_client = ActionClient(self.n, MoveArmGuarded, '/arm/move_guarded')
+        if not self.guarded_client.wait_for_server(timeout_sec=5):
+            raise RuntimeError('guarded-moves requires the running /arm/move_guarded action')
 
     def emit(self, row):
         if row['phase'] in ('PREGRASP','PICK_ALIGNED') and 'fresh_measurement' in row:
@@ -292,7 +376,8 @@ class RealIO(PlanInspector):
             self.arm_request('DESCEND',target,False)
             self.report['startup_held_piece_set_down']=True
         self.held = False
-        self.gripper_move(self.demo['startup_open_raw'], False)
+        self.gripper_move(self.demo['startup_open_raw'],False,
+                          reuse_open='startup' in self.demo.get('row_speedups', []))
         self.report['startup_open_completed'] = True
         # A low empty start must first leave the contact region vertically.
         if self.demo.get('calibration_mode')=='supervised_flat_table':
@@ -340,7 +425,7 @@ class RealIO(PlanInspector):
                          requirements='exclusive control; empty bare-table support; source and stack envelopes/exit clear')
         self.commissioned=True
 
-    def scan(self, force_fresh=False):
+    def scan(self, force_fresh=False, on_view=None):
         if not self.commissioned:
             raise RuntimeError('physical scan requires completed pick precheck')
         if not self.at_home:
@@ -371,7 +456,37 @@ class RealIO(PlanInspector):
         directory=self.out/('scan-recheck' if force_fresh and (self.out/'scan').exists() else 'scan')
         directory.mkdir()
         # Demo owns HOME_START; retain the scanner's final Home and all guards.
-        scanner = Controller(dict(self.c, initial_home=False), directory, True)
+        scan_config = dict(self.c, initial_home=False)
+        if 'scan-order' in self.demo.get('row_speedups', []):
+            scan_config['view_order'] = self.c['alternate_view_order']
+        scanner = Controller(scan_config, directory, True)
+        capture_watch = None
+        if on_view is not None:
+            # 开局扫描在既有点位停稳后保存配准 RGB-D，不把近景识别不全计为全盘清点。
+            collect_scene = scanner.collect
+            def collect_view(view, attempt=0):
+                nonlocal capture_watch
+                qualified = collect_scene(view, attempt)
+                if qualified:
+                    # The scanner's time-series exposure and the separate RGB-D
+                    # capture have different start times. Requalify the stop at
+                    # the handoff with the normal continuous stationary window.
+                    _,joint,stop_ns=scanner.stopped(history_start_ns=scanner.arrived_ns)
+                    if max(abs(np.asarray(joint.position)-scanner.view_stop_positions))>.001:
+                        raise RuntimeError('两次采图之间的停姿偏离了已验收站位')
+                    capture_watch = {'last_ns': stop_ns, 'position': tuple(joint.position)}
+                    try:
+                        review = on_view(view['id'], scanner.spin)
+                        if isinstance(review, dict) and review.get('speed_events'):
+                            scanner.phase('RGBD_WINDOW_SPEED_REVIEW', view_id=view['id'], attempt=attempt, **review)
+                            scanner.report['physical_stop_confirmed'] = False
+                            scanner.stopped(history_start_ns=scanner.now())
+                            if not review['accepted']:
+                                return False  # Existing per-view retry; unresolved windows never enter the atlas.
+                    finally:
+                        capture_watch = None
+                return qualified
+            scanner.collect = collect_view
         # Give the existing scanner the same interrupt and real gripper monitor.
         original_spin = scanner.spin
         def scan_spin(check_abort=True):
@@ -385,11 +500,23 @@ class RealIO(PlanInspector):
             if check_abort and self.abort:
                 raise RuntimeError('operator interrupted')
             if check_abort:
+                speeds = ()
+                if self.scan_grip_fault is not None:
+                    raise RuntimeError('空爪扫描曾收到持物或掉落反馈：'+str(self.scan_grip_fault))
+                if capture_watch is not None:
+                    speeds = self.await_scan_gripper(scanner, capture_watch)
                 s = self.gripper_state(idle=True)
                 if s.object_detected:
                     raise RuntimeError('unexpected object during scan')
+                if capture_watch is not None:
+                    return capture_watch['last_ns'], speeds
         scanner.spin = scan_spin
-        okay = scanner.run()
+        self.scan_grip_fault=None
+        self.scan_empty_since_ns=self.now()
+        try:
+            okay = scanner.run()
+        finally:
+            self.scan_empty_since_ns=None
         self.report['scan_result_file'] = str(directory/'scan-result.json')
         if not okay:
             raise RuntimeError('scan fault: '+scanner.report['error']+
@@ -398,11 +525,74 @@ class RealIO(PlanInspector):
         if max(abs(a-b) for a,b in zip(self.pair()[1].position,self.home_joints))>self.demo['home_joint_tolerance_rad']:
             raise RuntimeError('scan did not finish at measured formal Home')
         self.at_home=True
-        if self.demo.get('business_mode')=='row':
+        if on_view is None and self.demo.get('business_mode')=='row':
             self.recheck_unlocated_scan_targets(scanner.report,directory)
         self.report.setdefault('scan_history',[]).append(dict(
             result_file=self.report['scan_result_file'],fresh_recheck=force_fresh))
         return scanner.report
+
+    def await_scan_gripper(self, scanner, watch):
+        """At a completed empty camera stop, service callbacks before ending the scan on latency."""
+        def empty_feedback(g):
+            return (g is not None and not g.simulated and g.connected and g.feedback_valid
+                    and g.commands_enabled and g.initialization==1 and not g.busy
+                    and not g.object_detected and not g.object_dropped and g.grip_status==1
+                    and abs(g.position_raw-self.demo['measured']['open_raw'])<=5
+                    and 0<=g.feedback_age_sec<=self.gripper_freshness)
+        anchor=np.asarray(scanner.view_stop_positions)
+        speeds = {}
+        def check_arm():
+            if self.abort or scanner.abort or self.scan_grip_fault is not None:
+                raise RuntimeError('扫描被中止或空爪监测出现异常')
+            arm,joint=scanner.pair()
+            age=(self.now()-stamp(arm))*1e-9
+            if not 0<=age<=.2 or stamp(arm)<watch['last_ns']:
+                raise RuntimeError(f'扫描停姿反馈时间异常：年龄 {age:.4f}s')
+            for t in sorted(scanner.arm.keys() & scanner.joint.keys()):
+                if t <= watch['last_ns']:
+                    continue
+                state, sample = scanner.arm[t], scanner.joint[t]
+                q, v = np.asarray(sample.position), np.asarray(sample.velocity)
+                if q.shape!=(6,) or v.shape!=(6,) or not (np.isfinite(q).all() and np.isfinite(v).all()):
+                    raise RuntimeError('扫描停姿关节反馈不完整')
+                dt = (t - watch['last_ns']) * 1e-9
+                deviation = float(np.max(np.abs(q-anchor)))
+                if (not state.feedback_fresh or not state.reference_valid or state.busy or state.simulated
+                        or state.controller_mode!=5 or dt>.2 or deviation>.001):
+                    raise RuntimeError(f'扫描停姿未通过：间隔 {dt:.4f}s，偏移 {deviation:.6f}rad，'
+                                       f'模式 {state.controller_mode}，忙 {state.busy}，参考有效 {state.reference_valid}')
+                speed = max(float(np.max(np.abs(v))), float(np.max(np.abs(q-watch['position']))) / dt)
+                if speed > STATIONARY_SPEED_RAD_S:
+                    speeds[t] = (watch['last_ns'], speed)
+                watch.update(last_ns=t, position=q)
+        check_arm()
+        initial=self.gripper
+        if not empty_feedback(initial):
+            raise RuntimeError('采图位夹爪空闲或连接状态异常')
+        age=(self.now()-stamp(initial))*1e-9
+        if 0<=age<=.5 and initial.feedback_age_sec+age<=self.gripper_freshness:
+            return speeds
+        if (age<0 or self.held or not scanner.report['physical_stop_confirmed'] or
+                any(h is not None for h in (scanner.goal,scanner.pending,scanner.terminal,
+                    self.goal,self.pending,self.grip_goal,self.grip_pending))):
+            raise RuntimeError('非空爪实测停姿无法等待夹爪反馈')
+        deadline=time.monotonic()+self.gripper_freshness
+        while time.monotonic()<deadline:
+            if self.abort or scanner.abort:
+                raise RuntimeError('operator interrupted')
+            rclpy.spin_once(self.n,timeout_sec=.003)
+            rclpy.spin_once(scanner.n,timeout_sec=0.)
+            check_arm()
+            g=self.gripper
+            if not empty_feedback(g):
+                raise RuntimeError('等待期间夹爪反馈报告异常')
+            if stamp(g)>stamp(initial):
+                gap=(self.now()-stamp(g))*1e-9
+                if 0<=gap<=.5 and g.feedback_age_sec+gap<=self.gripper_freshness:
+                    self.report.setdefault('stationary_gripper_reacquisitions',[]).append(
+                        dict(old_stamp_ns=stamp(initial),new_stamp_ns=stamp(g),old_topic_age_s=age))
+                    return speeds
+        raise RuntimeError('停稳采图位在限时内未重新取得新鲜夹爪反馈')
 
     def rescan(self, prior_identities):
         from chess_robot_tasks.demo import qualified_scene_window
@@ -426,7 +616,11 @@ class RealIO(PlanInspector):
         if not limit:
             return
         hints=[]
-        for view in scan.get('views',[]):
+        views = scan.get('views',[])
+        if 'scan-order' in self.demo.get('row_speedups', []):
+            priority = {view['id']: index for index, view in enumerate(self.c['views'])}
+            views = sorted(views, key=lambda view: priority[view['view_id']])
+        for view in views:
             if not view.get('unlocated_observations'):
                 continue
             stem=view['view_id']+('-retry'+str(view['attempt']) if view.get('attempt') else '')
@@ -451,18 +645,24 @@ class RealIO(PlanInspector):
             row=dict(search_xy_m=xy,coordinate_basis='image ray/table plane; search hint only')
             self.report.setdefault('scan_directional_rechecks',[]).append(row)
             target=[*xy,self.demo['hover_tcp_base_z_m']]
-            plan=self.arm_request('PREGRASP',target,True,allow_plan_rejection=True)
             floor=self.demo['active_observation']['min_tcp_base_z_m']
-            poses=list(sampled_tcp_poses(self.transfer_guard,[dict(positions=list(p.positions)) for p in plan.trajectory.points])) if plan.code==0 else []
-            if not poses or any(pose[2,3]<floor for pose in poses):
-                row.update(status='PLAN_REJECTED',detail=plan.detail)
-                continue
-            scan['returned_home']=False
+            guarded=self.guarded_client is not None
+            if not guarded:
+                plan=self.arm_request('PREGRASP',target,True,allow_plan_rejection=True)
+                poses=list(sampled_tcp_poses(self.transfer_guard,[dict(positions=list(p.positions)) for p in plan.trajectory.points])) if plan.code==0 else []
+                if not poses or any(pose[2,3]<floor for pose in poses):
+                    row.update(status='PLAN_REJECTED',detail=plan.detail)
+                    continue
             self.active_observation_floor=floor
             try:
-                self.arm_request('PREGRASP',target,False)
+                result=self.arm_request('PREGRASP',target,False,allow_plan_rejection=guarded,
+                                        constraints=dict(min_tcp_z_m=floor) if guarded else None)
             finally:
                 self.active_observation_floor=None
+            if result.code!=MoveArm.Result.COMPLETED:
+                row.update(status='PLAN_REJECTED',detail=result.detail)
+                continue
+            scan['returned_home']=False
             self.at_home=False
             frame=self.latest_scene
             source=dict(scene_identity=(frame['stationary_generation'],frame['controller_epoch'],frame['track_namespace'],
@@ -503,7 +703,7 @@ class RealIO(PlanInspector):
         if self.demo.get('pick_neighbor_policy','radial')=='finger_model':
             self.pick_envelope=finger_neighbor_envelope(self.transfer_guard,self.active_orientation_xyzw,
                 self.demo['measured']['piece_radius_m'],self.demo['neighbor_clearance_m'],self.demo['descent_tolerance_m'],
-                self.c['rotation_tolerance_rad'])
+                self.c['rotation_tolerance_rad'], include_footprint='pick_view_side_m' in self.demo)
             self.report.setdefault('source_neighbor_envelopes',[]).append(dict(
                 orientation_xyzw=self.active_orientation_xyzw,**self.pick_envelope))
 
@@ -569,8 +769,8 @@ class RealIO(PlanInspector):
     def end_pick(self):
         self.active_orientation_xyzw=self.demo['orientation_xyzw']
 
-    def arm_goal(self, operation, xyz, plan):
-        g = MoveArm.Goal()
+    def arm_goal(self, operation, xyz, plan, constraints=None):
+        g = (self.guarded_move if constraints is not None else MoveArm).Goal()
         g.operation = getattr(g, operation)
         g.profile = ('table_contact' if self.demo.get('calibration_mode')=='supervised_flat_table' and operation in ('DESCEND','RETREAT') else self.c['profile']); g.plan_only = plan
         g.target.header.frame_id = 'base_link'
@@ -582,20 +782,25 @@ class RealIO(PlanInspector):
             g.target.pose.position.x,g.target.pose.position.y,g.target.pose.position.z = p
             q = getattr(self,'active_orientation_xyzw',self.demo['orientation_xyzw'])
             g.target.pose.orientation.x,g.target.pose.orientation.y,g.target.pose.orientation.z,g.target.pose.orientation.w = q
+        if constraints is not None:
+            for field, value in constraints.items():
+                setattr(g, field, value)
         return g
 
-    def arm_request(self, operation, xyz, plan, before_send=None, allow_plan_rejection=False):
+    def arm_request(self, operation, xyz, plan, before_send=None, allow_plan_rejection=False, *,
+                    constraints=None, allow_direct_fallback=False):
         if not self.prechecked:
             raise RuntimeError('physical arm adapter requires completed precheck')
         self.stopped(); self.check_parameters()
         self.gripper_state(held=self.held, idle=True)
         if before_send is not None:
             before_send()
-        request=self.arm_goal(operation,xyz,plan)
+        request=self.arm_goal(operation,xyz,plan,constraints)
+        client=self.guarded_client if constraints is not None else self.client
         if not plan:
             self.observation_window=None
             self.stationary_history_after_ns=self.now()
-        self.pending = self.client.send_goal_async(request)
+        self.pending = client.send_goal_async(request)
         self.goal = self.wait(self.pending, 8); self.pending = None
         if not self.goal.accepted:
             raise RuntimeError('arm rejected '+operation)
@@ -603,12 +808,26 @@ class RealIO(PlanInspector):
         if not plan:
             self.report['physical_stop_confirmed'] = False
         reply = self.wait(self.terminal, 60, monitor=True)
-        self.report['actions'].append(dict(operation=operation, requested_tcp_m=xyz,
-                                          plan_only=plan, status=reply.status, result=convert(reply.result)))
+        recorded=dict(operation=operation, requested_tcp_m=xyz, plan_only=plan,
+                      status=reply.status,result=convert(reply.result))
+        if constraints is not None:
+            recorded['path_constraints']=constraints
+        self.report['actions'].append(recorded)
         if (plan and allow_plan_rejection and reply.status==6 and
                 reply.result.code==14 and not reply.result.executed):
             self.goal=self.terminal=None
             return reply.result
+        if not plan and reply.status==6 and not reply.result.executed and not reply.result.trajectory.points:
+            if (constraints is not None and allow_plan_rejection and reply.result.final_tcp_valid and
+                    reply.result.code in (MoveArm.Result.PLANNING_FAILED,self.guarded_move.Result.PATH_CONSTRAINT_FAILED)):
+                self.goal=self.terminal=None
+                self.stopped()
+                return reply.result
+            if allow_direct_fallback and direct_row_path_rejected(reply.result):
+                self.goal=self.terminal=None
+                self.stopped()
+                self.gripper_state(idle=True)
+                raise DirectRowPathRejected(reply.result.detail)
         if (not plan and operation=='DESCEND' and not self.held
                 and self.demo.get('business_mode')=='row' and reply.status==6
                 and reply.result.code==14 and not reply.result.executed
@@ -641,6 +860,11 @@ class RealIO(PlanInspector):
                     raise RuntimeError('measured endpoint orientation mismatch')
         return reply.result
 
+    def held_transfer_minimum(self):
+        radius=.025
+        top=self.demo['table_z_m']+(1 if self.demo.get('business_mode')=='row' else self.layers)*self.demo['piece_thickness_m']
+        return top+radius+.020
+
     def check_held_transfer(self, plan):
         # Check the added piece, which is absent from the arm's fixed-tool hulls.
         guard=self.transfer_guard
@@ -649,8 +873,7 @@ class RealIO(PlanInspector):
         tcp=np.asarray(guard['tcp']).reshape(4,4)
         # A conservative sphere encloses the 40mm x 13mm piece around the TCP.
         radius=.025
-        top=self.demo['table_z_m']+(1 if self.demo.get('business_mode')=='row' else self.layers)*self.demo['piece_thickness_m']
-        minimum=top+radius+.020
+        minimum=self.held_transfer_minimum()
         checked=0
         for sample in plan.trajectory.points:
             pose=np.eye(4)
@@ -666,7 +889,18 @@ class RealIO(PlanInspector):
         self.report.setdefault('payload_transfer_checks',[]).append(dict(samples=checked,min_tcp_z_m=minimum,enclosing_radius_m=radius,layers=self.layers))
         return minimum
 
-    def move(self, operation, xyz, object_state):
+    def direct_row_pick_view(self, xyz):
+        if self.gripper_state(idle=True).object_detected:
+            raise RuntimeError('direct transition requires an empty gripper')
+        self.log_event('DIRECT_ROW_PICK_VIEW')
+        try:
+            self.move('PREGRASP', xyz, 'empty', allow_direct_fallback=True)
+        except DirectRowPathRejected as error:
+            self.log_event('DIRECT_ROW_PICK_HOME_FALLBACK', reason=str(error))
+            self.home()
+            self.move('PREGRASP', xyz, 'empty')
+
+    def move(self, operation, xyz, object_state, *, allow_direct_fallback=False):
         if self.demo.get('business_mode')=='row' and operation=='PREGRASP' and xyz[2]>=.11:
             state,_,_=self.stopped()
             q=state.tcp.pose.orientation
@@ -701,10 +935,12 @@ class RealIO(PlanInspector):
         direct_guarded_row_motion=(self.demo.get('business_mode')=='row' and
             self.demo.get('calibration_mode')=='supervised_flat_table' and
             (operation in ('HOME','DESCEND','RETREAT') or operation=='PREGRASP' and not self.held))
-        plan=None if direct_guarded_row_motion else self.arm_request(operation, xyz, True)
+        check_transfer=(self.demo.get('calibration_mode')=='supervised_flat_table' and self.held and operation=='PREGRASP')
+        guarded_transfer=check_transfer and self.guarded_client is not None
+        plan=None if direct_guarded_row_motion or guarded_transfer else self.arm_request(operation, xyz, True)
         transfer_floor=None
-        if self.demo.get('calibration_mode')=='supervised_flat_table' and self.held and operation=='PREGRASP':
-            transfer_floor=self.check_held_transfer(plan)
+        if check_transfer:
+            transfer_floor=self.held_transfer_minimum() if guarded_transfer else self.check_held_transfer(plan)
         # The fixed arm guard does not contain payload/stack geometry. A reviewed
         # commissioning artifact and a concrete operator segment review are
         # mandatory for these stages; never describe PLAN_READY as payload proof.
@@ -725,7 +961,10 @@ class RealIO(PlanInspector):
                     n,s=pick_target_observation(self.demo)
                     latest=self.qualify_pick_target(self.target_measurement,self.observe(reuse_recent=True,duration_s=s,min_frames=n),allow_motion=False)
                 except RuntimeError as e:
-                    from chess_robot_tasks.demo import TargetUnavailable,ObservationUnavailable
+                    from chess_robot_tasks.demo import TargetUnavailable, ObservationUnavailable, PickViewRecheckRequired
+                    if (self.demo.get('business_mode') == 'row' and self.demo.get('pick_yaw_rechecks_deg')
+                            and str(e) == 'unlocated/incomplete observation in target view'):
+                        raise PickViewRecheckRequired(str(e)) from e
                     if not isinstance(e,ObservationUnavailable) and str(e) not in (
                             'unlocated/incomplete observation in target view',
                             'target absent, displaced or association ambiguous',
@@ -756,7 +995,11 @@ class RealIO(PlanInspector):
                 self.check_row_slot_empty(xyz[:2],allow_motion=False,reuse_recent=True)
         self.active_transfer_floor=transfer_floor
         try:
-            self.arm_request(operation, xyz, False,before_send=refresh)
+            result=self.arm_request(operation,xyz,False,before_send=refresh,
+                                    constraints=dict(min_tcp_z_m=transfer_floor) if guarded_transfer else None,
+                                    allow_direct_fallback=allow_direct_fallback)
+            if guarded_transfer:
+                self.check_held_transfer(result)
         finally:
             self.active_transfer_floor=None
         self.at_home=operation=='HOME'
@@ -909,17 +1152,23 @@ class RealIO(PlanInspector):
         if not 0 <= (self.now()-t)*1e-9<=.5:
             raise RuntimeError('target measurement expired before descent')
 
-    def gripper_move(self, raw, contact):
+    def gripper_move(self, raw, contact, *, reuse_open=False):
         if not self.prechecked:
             raise RuntimeError('gripper command requires completed precheck')
         self.stopped()
         before=self.gripper_state(held=self.held, idle=True)
         if contact and (before.object_detected or before.grip_status!=1):
             raise RuntimeError('new grasp requires confirmed empty baseline')
+        self.observation_window=None
+        if (reuse_open and not contact and not before.object_detected and
+                before.grip_status==1 and abs(before.position_raw-raw)<=5):
+            evidence=dict(stamp_ns=stamp(before),position_raw=before.position_raw,requested_raw=raw)
+            self.report.setdefault('verified_open_reuses',[]).append(evidence)
+            self.log_event('GRIPPER_ALREADY_OPEN', **evidence)
+            return
         g=MoveGripper.Goal();g.operation=g.MOVE;g.position_raw=raw
         g.force_percent=self.demo['force_percent'];g.require_contact=contact;g.timeout_sec=5.
         started=self.now()
-        self.observation_window=None
         self.grip_pending=self.grip_client.send_goal_async(g)
         self.grip_goal=self.wait(self.grip_pending,8);self.grip_pending=None
         if not self.grip_goal.accepted:
@@ -948,7 +1197,8 @@ class RealIO(PlanInspector):
     def open_empty(self):
         if self.gripper_state(idle=True).object_detected:
             raise RuntimeError('unexpected object; refusing to open')
-        self.gripper_move(self.demo['measured']['open_raw'],False)
+        self.gripper_move(self.demo['measured']['open_raw'],False,
+                          reuse_open=self.commissioned and self.demo.get('business_mode')=='row')
 
     def grasp(self):
         self.gripper_move(self.demo['measured']['close_raw'],True)
@@ -1029,15 +1279,15 @@ class RealIO(PlanInspector):
         for attempt in range(attempts):
             envelope=self.pick_envelope if self.demo.get('pick_neighbor_policy')=='finger_model' else None
             half_extent,heights=self.pick_view_bounds() if envelope else (None,None)
-            rois={id(frame):self.row_slot_visible(frame,seed['base_surface_center_m'][:2],half_extent,heights)
-                  for frame in frames}
+            xy = seed['base_surface_center_m'][:2]
+            overlaps = {id(frame): self.pick_view_overlap(frame,xy,half_extent,heights) for frame in frames}
             def neighbor_conflict(target,other):
                 delta=np.array(other[:2])-target[:2]
                 return (np.linalg.norm(delta)<envelope['outer_radius_m'] and
                         np.all(delta>=envelope['lower_xy_m']) and np.all(delta<=envelope['upper_xy_m']))
             try:
                 return qualified_target(self.demo,seed,frames,geometry_only=True,
-                    unlocated_overlap=lambda frame,detection:detection_overlaps_roi(detection,rois[id(frame)]),
+                    unlocated_overlap=lambda frame,detection:overlaps[id(frame)](detection),
                     neighbor_conflict=neighbor_conflict if envelope else None,
                     min_frames=n,min_span_s=s)
             except RuntimeError as error:
@@ -1053,17 +1303,38 @@ class RealIO(PlanInspector):
         # 三维近邻用棋子中心判断，二维外框已经包含棋子半径，只扩展完整指体和姿态误差。
         envelope=self.pick_envelope
         half=np.maximum(np.abs(envelope['lower_xy_m']),np.abs(envelope['upper_xy_m']))-envelope['piece_radius_m']
+        if 'pick_view_side_m' in self.demo:
+            half=np.full(2,self.demo['pick_view_side_m']/2)
         vertical_margin=self.demo['descent_tolerance_m']+envelope['rotation_margin_m']
         heights=[self.demo['table_z_m']-vertical_margin,
                  self.demo['table_z_m']+self.demo['piece_thickness_m']+vertical_margin]
         return half.tolist(),heights
+
+    def pick_view_overlap(self, frame, xy, half, heights):
+        if half is None or 'pick_view_side_m' not in self.demo:
+            roi = self.row_slot_visible(frame,xy,half,heights)
+            return lambda detection: detection_overlaps_roi(detection,roi)
+        from chess_robot_tasks.demo import ObservationUnavailable
+        from chess_robot_tasks.opening_geometry import projected_footprint, box_overlaps_footprint
+        rx,ry = half
+        square = [(-rx,-ry),(-rx,ry),(rx,ry),(rx,-ry)]
+        camera = self.base_camera_transform(frame)
+        polygons = [projected_footprint(xy,outline,heights,camera,frame['source_K'])
+                    for outline in (square,self.pick_envelope['footprint_xy_m'])]
+        size = np.asarray(frame['image_size'])
+        if any(np.any(poly < 10) or np.any(poly >= size-10) for poly in polygons):
+            raise ObservationUnavailable('entire row-slot clearance is not inside camera view')
+        def overlaps(detection):
+            box = detection_box(detection)
+            return any(box_overlaps_footprint(box,poly) for poly in polygons)
+        return overlaps
 
     def base_camera_transform(self, frame):
         calibration=frame['identity']['calibration']
         content=Path(calibration).read_bytes()
         if hashlib.sha256(content).hexdigest()!=frame['identity']['calibration_sha256']:
             raise RuntimeError('scene hand-eye calibration file changed')
-        flange_camera=np.array(yaml.load(content,Loader=getattr(yaml,'CSafeLoader',yaml.SafeLoader))['flange_T_camera'])
+        flange_camera=parsed_handeye(content)
         tcp_pose=next(sampled_tcp_poses(self.transfer_guard,[{'positions':frame['source_joint_position_rad']}]))
         return tcp_pose@np.linalg.inv(np.array(self.transfer_guard['tcp']).reshape(4,4))@flange_camera
 
@@ -1149,12 +1420,12 @@ class RealIO(PlanInspector):
         pixel=projection[:2]/projection[2]
         from chess_robot_tasks.demo import complete_detection,ObservationUnavailable
         try:
-            roi=self.row_slot_visible(frame,focus_xy,clearance_xy,height_range)
+            overlaps=self.pick_view_overlap(frame,focus_xy,clearance_xy,height_range)
         except ObservationUnavailable:
             blocking=[]
         else:
             blocking=[d['box_xyxy'] for d in frame['detections'] if not complete_detection(d)
-                      and d.get('box_xyxy') is not None and detection_overlaps_roi(d,roi)]
+                      and d.get('box_xyxy') is not None and overlaps(d)]
         if blocking:
             centers=[np.array([(box[0]+box[2])/2,(box[1]+box[3])/2]) for box in blocking]
             closest=min(centers,key=lambda center:np.linalg.norm(center-pixel))
@@ -1238,30 +1509,42 @@ class RealIO(PlanInspector):
                              reason=str(error),status='PLANNING')
                     self.report.setdefault('active_observation_attempts',[]).append(row)
                     self.log_event('OBSERVATION_APPROACH_PLAN', **row)
-                    plan=self.arm_request(operation,target,True,allow_plan_rejection=True)
-                    if plan.code!=0:
-                        row.update(status='PLAN_REJECTED',detail=plan.detail)
-                        continue
-                    points=[dict(positions=list(point.positions)) for point in plan.trajectory.points]
-                    poses=list(sampled_tcp_poses(self.transfer_guard,points))
                     radius=policy.get('max_xy_offset_m',.04)
-                    if not poses or any(pose[2,3]<floor or pose[2,3]>ceiling+tolerance or
-                                        np.linalg.norm(pose[:2,3]-np.array(focus_xy))>radius for pose in poses):
-                        row.update(status='PLAN_REJECTED',detail='preview leaves bounded observation corridor')
-                        continue
-                    if self.held:self.check_held_transfer(plan)
+                    constraints=None
+                    if self.guarded_client is not None:
+                        minimum=max(floor,self.held_transfer_minimum()) if self.held else floor
+                        constraints=dict(min_tcp_z_m=minimum,limit_corridor=True,max_tcp_z_m=ceiling+tolerance,
+                                         center_x_m=float(focus_xy[0]),center_y_m=float(focus_xy[1]),radius_m=radius)
+                    else:
+                        plan=self.arm_request(operation,target,True,allow_plan_rejection=True)
+                        if plan.code!=0:
+                            row.update(status='PLAN_REJECTED',detail=plan.detail)
+                            continue
+                        points=[dict(positions=list(point.positions)) for point in plan.trajectory.points]
+                        poses=list(sampled_tcp_poses(self.transfer_guard,points))
+                        if not poses or any(pose[2,3]<floor or pose[2,3]>ceiling+tolerance or
+                                            np.linalg.norm(pose[:2,3]-np.array(focus_xy))>radius for pose in poses):
+                            row.update(status='PLAN_REJECTED',detail='preview leaves bounded observation corridor')
+                            continue
+                        if self.held:self.check_held_transfer(plan)
                     def unchanged_start():
                         if np.linalg.norm(position(self.pair()[0])-current)>.003:
                             raise RuntimeError('observation start changed after planning')
                         self.wait_observation_view(source,current,purpose+':before_execute')
                     self.active_observation_floor=floor
                     try:
-                        self.arm_request(operation,target,False,before_send=unchanged_start)
+                        result=self.arm_request(operation,target,False,before_send=unchanged_start,
+                                                allow_plan_rejection=constraints is not None,constraints=constraints)
                     except RuntimeError as failure:
                         row.update(status='APPROACH_ABORTED',detail=str(failure))
                         raise
                     finally:
                         self.active_observation_floor=None
+                    if result.code!=MoveArm.Result.COMPLETED:
+                        row.update(status='PLAN_REJECTED',detail=result.detail)
+                        continue
+                    if constraints is not None and self.held:
+                        self.check_held_transfer(result)
                     self.at_home=False
                     row['status']='MOVED_FOR_FRESH_OBSERVATION'
                     self.log_event('OBSERVATION_APPROACH_RECHECK', **row)
@@ -1549,9 +1832,21 @@ class RealIO(PlanInspector):
         self.confirm('STABLE',layer,expected_top_z_m=expected_z,
                      requirements='piece released; tower supported and stable after withdrawal; fingers clear')
 
-    def home(self):
+    def home(self, *, reuse_verified_home=False, reuse_measured_home=False):
         if self.gripper_state(idle=True).object_detected:
             raise RuntimeError('cannot finish Home with unexpected object')
+        if reuse_measured_home or (reuse_verified_home and self.at_home):
+            self.check_parameters()
+            _,joint,stamp_ns=self.stopped()
+            error=max(abs(a-b) for a,b in zip(joint.position,self.home_joints))
+            if error<=self.demo['home_joint_tolerance_rad']:
+                if self.gripper_state(idle=True).object_detected:
+                    raise RuntimeError('cannot finish Home with unexpected object')
+                evidence=dict(stamp_ns=stamp_ns,max_joint_error_rad=error)
+                self.at_home=True
+                self.report.setdefault('verified_home_reuses',[]).append(evidence)
+                self.log_event('ALREADY_AT_FORMAL_HOME', **evidence)
+                return
         self.move('HOME',None,'empty')
 
     def halt(self, object_state):
@@ -1576,6 +1871,8 @@ class RealIO(PlanInspector):
         self.report.update(object_state=object_state,gripper_cancel_guarantees_stop=False)
 
     def close(self):
+        if self.guarded_client is not None:
+            self.guarded_client.destroy()
         self.grip_client.destroy()
         super().close()
 
@@ -1587,6 +1884,7 @@ def execute(config, out, authorization):
     signal.signal(signal.SIGINT,interrupt);signal.signal(signal.SIGTERM,interrupt)
     demo=(RowDemo if config.get('business_mode')=='row' else Demo)(config,io.emit)
     try:
+        io.connect_guarded_moves()
         demo.run(io)
         if isinstance(demo,RowDemo):
             io.report['status']='COMPLETE' if demo.goal_complete() else 'PARTIAL'

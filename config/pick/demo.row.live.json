@@ -27,6 +27,7 @@
   "stack_exclusion_radius_m": 0.06,
   "retired_radius_m": 0.03,
   "neighbor_clearance_m": 0.11,
+  "pick_view_side_m": 0.08,
   "reassociate_radius_m": 0.012,
   "descent_tolerance_m": 0.003,
   "vertical_clearance_m": 0.1,

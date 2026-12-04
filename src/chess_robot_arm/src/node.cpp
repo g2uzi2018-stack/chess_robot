@@ -4,12 +4,14 @@
 #include "chess_robot_arm/geometry_guard.hpp"
 #include "chess_robot_arm/net.hpp"
 #include <chess_robot_interface/action/move_arm.hpp>
+#include <chess_robot_interface/action/move_arm_guarded.hpp>
 #include <chess_robot_interface/action/move_joints.hpp>
 #include <chess_robot_interface/msg/arm_state.hpp>
 #include <chess_robot_interface/srv/confirm_grasp.hpp>
 #include <chess_robot_interface/srv/initialize_reference.hpp>
 #include <chess_robot_interface/srv/restore_reference.hpp>
 #include <chess_robot_interface/srv/restore_checkpoint.hpp>
+#include <cmath>
 #include <map>
 #include <condition_variable>
 #include <iomanip>
@@ -18,13 +20,17 @@
 #include <sensor_msgs/msg/joint_state.hpp>
 #include <sstream>
 #include <thread>
+#include <type_traits>
 
 namespace chess_robot_arm {
 using Move = chess_robot_interface::action::MoveArm;
+using GuardedMove = chess_robot_interface::action::MoveArmGuarded;
 using JointMove = chess_robot_interface::action::MoveJoints;
+using GuardedHandle = rclcpp_action::ServerGoalHandle<GuardedMove>;
 using JointHandle = rclcpp_action::ServerGoalHandle<JointMove>;
 using Handle = rclcpp_action::ServerGoalHandle<Move>;
 namespace {
+// 把 ROS GoalUUID 编成稳定十六进制任务编号，供接单条件、取消和确认匹配。
 std::string idString(const rclcpp_action::GoalUUID &id) {
   std::ostringstream s;
   for (auto x : id)
@@ -94,10 +100,12 @@ class ArmNode final : public rclcpp::Node {
   TaskGate gate_;
   std::atomic<bool> shutdown_{false}, feedback_shutdown_{false};
   std::thread feedback_thread_, worker_thread_;
+  // 只保护待执行函数、待回复函数及活动句柄；锁外执行任务和 ROS 最终结果操作。
   std::mutex queue_mutex_;
   std::condition_variable queue_cv_;
   std::function<void()> pending_, terminal_;
   rclcpp_action::Server<JointMove>::SharedPtr joint_action_;
+  rclcpp_action::Server<GuardedMove>::SharedPtr guarded_action_;
   rclcpp_action::Server<Move>::SharedPtr action_;
   rclcpp::Service<chess_robot_interface::srv::ConfirmGrasp>::SharedPtr
       confirm_;
@@ -282,31 +290,66 @@ class ArmNode final : public rclcpp::Node {
     }
     c.validate();
   }
-  Goal decode(const Move::Goal &g) {
-    if (g.operation > Move::Goal::HOME)
-      throw Failure(INVALID_GOAL, "unknown operation");
+  // 共用笛卡尔目标字段校验：采集时间、base_link、位姿与档位；Home 忽略目标位姿。
+  Goal decodeCartesian(const geometry_msgs::msg::PoseStamped &target,
+                       Operation operation, const std::string &profile,
+                       bool plan_only) {
     Goal goal;
-    goal.operation = static_cast<Operation>(g.operation);
-    goal.profile = g.profile.empty() ? config_.default_profile : g.profile;
-    goal.plan_only = g.plan_only;
-    config_.profile(g.profile);
-    config_.forProfile(g.profile);
+    goal.operation = operation;
+    goal.profile = profile.empty() ? config_.default_profile : profile;
+    goal.plan_only = plan_only;
+    config_.profile(profile);
+    config_.forProfile(profile);
     if (goal.operation != Operation::Home) {
-      validateCapture(g.target.header.frame_id,
-                      rclcpp::Time(g.target.header.stamp).seconds(),
+      validateCapture(target.header.frame_id,
+                      rclcpp::Time(target.header.stamp).seconds(),
                       now().seconds(), config_);
-      goal.target = poseTransform(g.target.pose);
+      goal.target = poseTransform(target.pose);
       validatePose(goal.target, config_);
     }
     return goal;
   }
+  // 将位姿 Action 转成核心目标；Home 忽略目标位姿，其余操作检查采集时间和 base_link。
+  Goal decode(const Move::Goal &g) {
+    if (g.operation > Move::Goal::HOME)
+      throw Failure(INVALID_GOAL, "unknown operation");
+    return decodeCartesian(g.target, static_cast<Operation>(g.operation),
+                           g.profile, g.plan_only);
+  }
+  // 将带几何守卫的位姿 Action 转成核心目标，仅允许 PREGRASP/DESCEND 并校验守卫参数。
+  Goal decode(const GuardedMove::Goal &g) {
+    if (g.operation != GuardedMove::Goal::PREGRASP &&
+        g.operation != GuardedMove::Goal::DESCEND)
+      throw Failure(INVALID_GOAL, "unknown guarded operation");
+    if (!geometry_guard_)
+      throw Failure(HARDWARE_DISABLED, "guarded motion requires a collision geometry guard");
+    if (!std::isfinite(g.min_tcp_z_m))
+      throw Failure(INVALID_GOAL, "min_tcp_z_m must be finite");
+    if (g.limit_corridor) {
+      if (!std::isfinite(g.max_tcp_z_m) || !std::isfinite(g.center_x_m) ||
+          !std::isfinite(g.center_y_m) || !std::isfinite(g.radius_m))
+        throw Failure(INVALID_GOAL, "corridor parameters must be finite");
+      if (g.max_tcp_z_m < g.min_tcp_z_m)
+        throw Failure(INVALID_GOAL, "max_tcp_z_m must be >= min_tcp_z_m");
+      if (!(g.radius_m > 0.0))
+        throw Failure(INVALID_GOAL, "radius_m must be > 0");
+    }
+    const Operation op = g.operation == GuardedMove::Goal::PREGRASP
+                             ? Operation::Pregrasp
+                             : Operation::Descend;
+    return decodeCartesian(g.target, op, g.profile, g.plan_only);
+  }
+  // 将关节 Action 转成核心目标并核对采集时间/有限数；单轴幅度和起点由规划器复查。
   Goal decode(const JointMove::Goal &g) {
     validateCapture(g.header.frame_id, rclcpp::Time(g.header.stamp).seconds(), now().seconds(), config_);
     Goal goal;
-    goal.operation=Operation::Joint; goal.positions=g.positions; goal.expected_start=g.expected_start;
+    goal.operation=Operation::Joint;
+    goal.positions=g.positions;
+    goal.expected_start=g.expected_start;
     goal.profile=g.profile.empty() ? config_.default_profile : g.profile;
     goal.plan_only=g.plan_only;
-    config_.profile(goal.profile); config_.forProfile(goal.profile);
+    config_.profile(goal.profile);
+    config_.forProfile(goal.profile);
     for(size_t i=0;i<6;++i)
       if(!std::isfinite(g.positions[i]) || !std::isfinite(g.expected_start[i]))
         throw Failure(INVALID_GOAL,"nonfinite joint target");
@@ -400,9 +443,20 @@ class ArmNode final : public rclcpp::Node {
           safety);
       auto start = state_->snapshot();
       auto plan = planner.plan(goal, start);
+      if constexpr (std::is_same_v<Action, GuardedMove>) {
+        if (gate_.canceled() || shutdown_)
+          throw Failure(CANCELED, "canceled after planning");
+        const auto &request=*h->get_goal();
+        std::optional<TcpCorridor> corridor;
+        if (request.limit_corridor)
+          corridor=TcpCorridor{{request.center_x_m,request.center_y_m},request.max_tcp_z_m,request.radius_m};
+        if (const auto reason=tcpPathViolation(plan,*model_,request.min_tcp_z_m,corridor))
+          throw Failure(GuardedMove::Result::PATH_CONSTRAINT_FAILED,*reason);
+      }
       result->trajectory = trajectory(plan);
       if (gate_.canceled() || shutdown_)
         throw Failure(CANCELED, "canceled after planning");
+      // 仅规划返回 PLAN_READY 和采样轨迹；不发点，但 IK/FK 查询仍访问控制器。
       if (goal.plan_only) {
         result->code = PLAN_READY;
         result->detail =
@@ -532,28 +586,45 @@ class ArmNode final : public rclcpp::Node {
     }
     state_pub_->publish(msg);
     std::shared_ptr<Handle> h;
+    std::shared_ptr<GuardedHandle> gh;
     std::shared_ptr<JointHandle> jh;
-    {std::lock_guard<std::mutex> l(queue_mutex_);h=active_.lock();jh=joint_active_.lock();}
+    {
+      std::lock_guard<std::mutex> l(queue_mutex_);
+      h=active_.lock();
+      gh=guarded_active_.lock();
+      jh=joint_active_.lock();
+    }
     publishActionFeedback<Move>(h,msg,s.fresh);
+    publishActionFeedback<GuardedMove>(gh,msg,s.fresh);
     publishActionFeedback<JointMove>(jh,msg,s.fresh);
   }
+  // 仅向仍活动的 Action 发送阶段与实测资格；TCP 是否可用由 fresh 明确标记。
   template<class Action> void publishActionFeedback(
       const std::shared_ptr<rclcpp_action::ServerGoalHandle<Action>> &h,
       const chess_robot_interface::msg::ArmState &msg,bool fresh) {
     if(!h || !h->is_active()) return;
     auto f=std::make_shared<typename Action::Feedback>();
-    f->phase=msg.phase;f->job_id=msg.job_id;f->tcp=msg.tcp;f->tcp_valid=fresh;
-    f->reference_valid=msg.reference_valid;f->signed_twist_rad=msg.signed_twist_rad;f->total_twist_rad=msg.total_twist_rad;
+    f->phase=msg.phase;
+    f->job_id=msg.job_id;
+    f->tcp=msg.tcp;
+    f->tcp_valid=fresh;
+    f->reference_valid=msg.reference_valid;
+    f->signed_twist_rad=msg.signed_twist_rad;
+    f->total_twist_rad=msg.total_twist_rad;
     h->publish_feedback(f);
   }
   std::weak_ptr<Handle> active_;
+  std::weak_ptr<GuardedHandle> guarded_active_;
   std::weak_ptr<JointHandle> joint_active_;
+  // 恢复后可选使能在 ROS 回调内执行；先独占任务位置，命令尝试后独立等实测确认。
   bool enableRecoveredHistory(bool attested,double stopped_dwell,std::string &detail) {
-    // Legacy opt-in remains explicit; never automatically retry an actuator attempt.
+    // 当前沿用显式选择的旧恢复使能分支；一旦进入便抑制自动恢复，不自动重试执行器操作。
     checkpoint_auto_inhibited_=true;
+    // 忙或故障锁定时跳过使能，保留已恢复历史并报告跳过原因。
     if(!gate_.reserve("checkpoint-enable")) {
       checkpoint_enable_status_="enable skipped: task admission busy/faulted; history restored";
-      detail+="; "+checkpoint_enable_status_;return true;
+      detail+="; "+checkpoint_enable_status_;
+      return true;
     }
     std::unique_ptr<TaskGate,std::function<void(TaskGate*)>> admission(&gate_,[](TaskGate *g){g->release();});
     const auto before=state_->snapshot();
@@ -698,7 +769,47 @@ class ArmNode final : public rclcpp::Node {
     }
   }
 
+  // 共用三类 Action 的服务端注册：先解码，执行请求另查许可，忙/故障/退出均拒绝。
+  template <class Action>
+  typename rclcpp_action::Server<Action>::SharedPtr registerAction(
+      const std::string &suffix,
+      std::weak_ptr<rclcpp_action::ServerGoalHandle<Action>> &active_slot,
+      const char *reject_label) {
+    return rclcpp_action::create_server<Action>(
+        this, endpoint(suffix),
+        [this, reject_label](const rclcpp_action::GoalUUID &id,
+               std::shared_ptr<const typename Action::Goal> g) {
+          try {
+            decode(*g);
+            if (!g->plan_only && !config_.hardwareAllowed())
+              return rclcpp_action::GoalResponse::REJECT;
+            if (shutdown_ || !gate_.reserve(idString(id)))
+              return rclcpp_action::GoalResponse::REJECT;
+            return rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE;
+          } catch (const std::exception &e) {
+            RCLCPP_WARN(get_logger(), "%s: %s", reject_label, e.what());
+            return rclcpp_action::GoalResponse::REJECT;
+          }
+        },
+        // 取消回调只记录请求；任务线程在检查点处理取消，并在需要时核对实体停止。
+        [this](std::shared_ptr<rclcpp_action::ServerGoalHandle<Action>> h) {
+          return gate_.cancel(idString(h->get_goal_id()))
+                     ? rclcpp_action::CancelResponse::ACCEPT
+                     : rclcpp_action::CancelResponse::REJECT;
+        },
+        // 接受回调只把函数交给任务线程并保留活动句柄，不在回调中规划。
+        [this, &active_slot](std::shared_ptr<rclcpp_action::ServerGoalHandle<Action>> h) {
+          {
+            std::lock_guard<std::mutex> l(queue_mutex_);
+            pending_ = [this, h] { process<Action>(h); };
+            active_slot = h;
+          }
+          queue_cv_.notify_one();
+        });
+  }
+
 public:
+  // 构造时读配置、建模型/接口和线程；不自动初始化历史或发送运动。
   ArmNode() : Node("chess_robot_arm") {
     configure();
     model_ = std::make_shared<chess_robot_twist::Model>(
@@ -720,55 +831,13 @@ public:
         endpoint("state"), 10);
     joints_pub_ = create_publisher<sensor_msgs::msg::JointState>(
         endpoint("joint_states"), 10);
-    action_ = rclcpp_action::create_server<Move>(
-        this, endpoint("move"),
-        [this](const rclcpp_action::GoalUUID &id,
-               std::shared_ptr<const Move::Goal> g) {
-          try {
-            decode(*g);
-            if (!g->plan_only && !config_.hardwareAllowed())
-              return rclcpp_action::GoalResponse::REJECT;
-            if (shutdown_ || !gate_.reserve(idString(id)))
-              return rclcpp_action::GoalResponse::REJECT;
-            return rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE;
-          } catch (const std::exception &e) {
-            RCLCPP_WARN(get_logger(), "goal rejected: %s", e.what());
-            return rclcpp_action::GoalResponse::REJECT;
-          }
-        },
-        [this](std::shared_ptr<Handle> h) {
-          return gate_.cancel(idString(h->get_goal_id()))
-                     ? rclcpp_action::CancelResponse::ACCEPT
-                     : rclcpp_action::CancelResponse::REJECT;
-        },
-        [this](std::shared_ptr<Handle> h) {
-          {
-            std::lock_guard<std::mutex> l(queue_mutex_);
-            pending_ = [this,h] {process<Move>(h);};
-            active_ = h;
-          }
-          queue_cv_.notify_one();
-        });
-    joint_action_ = rclcpp_action::create_server<JointMove>(
-      this, endpoint("move_joints"),
-      [this](const rclcpp_action::GoalUUID &id,std::shared_ptr<const JointMove::Goal> g) {
-        try {
-          decode(*g);
-          if(!g->plan_only && !config_.hardwareAllowed()) return rclcpp_action::GoalResponse::REJECT;
-          if(shutdown_ || !gate_.reserve(idString(id))) return rclcpp_action::GoalResponse::REJECT;
-          return rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE;
-        } catch(const std::exception &e) {
-          RCLCPP_WARN(get_logger(),"joint goal rejected: %s",e.what());
-          return rclcpp_action::GoalResponse::REJECT;
-        }
-      },
-      [this](std::shared_ptr<JointHandle> h) {
-        return gate_.cancel(idString(h->get_goal_id())) ? rclcpp_action::CancelResponse::ACCEPT : rclcpp_action::CancelResponse::REJECT;
-      },
-      [this](std::shared_ptr<JointHandle> h) {
-        {std::lock_guard<std::mutex> l(queue_mutex_);pending_=[this,h]{process<JointMove>(h);};joint_active_=h;}
-        queue_cv_.notify_one();
-      });
+    // 三类 Action 共用一个任务位置、请求线程、取消结果和反馈。
+    action_ = registerAction<Move>("move", active_, "goal rejected");
+    guarded_action_ = registerAction<GuardedMove>(
+        "move_guarded", guarded_active_, "guarded goal rejected");
+    joint_action_ = registerAction<JointMove>(
+        "move_joints", joint_active_, "joint goal rejected");
+    // 夹持服务只接收外部结果并匹配任务/阶段/截止时间，本节点不操作夹爪。
     confirm_ = create_service<chess_robot_interface::srv::ConfirmGrasp>(
         endpoint("confirm_grasp"),
         [this](

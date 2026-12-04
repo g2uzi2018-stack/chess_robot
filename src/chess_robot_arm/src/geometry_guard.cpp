@@ -1,7 +1,9 @@
+// 加载与 URDF 对应的凸包几何，逐姿态检查限位、奇异性、桌面和自碰间隙。
 #include "chess_robot_arm/geometry_guard.hpp"
 #include <Eigen/Dense>
 #include <fcl/fcl.h>
 #include <yaml-cpp/yaml.h>
+#include <sstream>
 namespace chess_robot_arm {
 namespace {
 using T = Eigen::Isometry3d;
@@ -31,6 +33,28 @@ void validateTableContactGoal(const Goal &goal, const Transform &start, const Co
   if (std::abs(z - start.translation().z()) > .15)
     throw Failure(INVALID_GOAL, "table_contact vertical travel exceeds 150mm");
 }
+std::optional<std::string> tcpPathViolation(const Plan &plan, const chess_robot_twist::Model &model,
+                                            double min_z, const std::optional<TcpCorridor> &corridor) {
+  for (const auto &segment : plan.segments) {
+    for (size_t i=0; i<segment.samples.size(); ++i) {
+      const Eigen::Vector3d p=model.tcp(segment.samples[i].q).translation();
+      const char *reason=nullptr;
+      if (!p.allFinite()) reason="nonfinite TCP";
+      else if (p.z()<min_z) reason="below minimum Z";
+      else if (corridor && p.z()>corridor->max_z) reason="above maximum Z";
+      else if (corridor && (p.head<2>()-corridor->center).norm()>corridor->radius)
+        reason="outside XY radius";
+      if (reason) {
+        std::ostringstream detail;
+        detail << "path constraint failed: segment=" << segment.phase << " sample=" << i
+               << " tcp_m=" << p.transpose() << " reason=" << reason;
+        return detail.str();
+      }
+    }
+  }
+  return std::nullopt;
+}
+// 保存几何模型和可变 FCL 对象；mutex 串行保护位姿更新和距离计算。
 struct GeometryGuard::Impl {
   Config c;
   std::shared_ptr<const chess_robot_twist::Model> model;

@@ -188,7 +188,7 @@ void Administrator::waitMode(const std::function<bool(uint64_t)> &predicate) {
   } while (Clock::now() < deadline);
   throw std::runtime_error("controller state transition deadline exceeded");
 }
-std::string Administrator::prepare(bool request_tcp, bool apply) {
+std::string Administrator::prepare(bool request_tcp, bool apply, bool clear_errors) {
   stationary();
   auto f = read_();
   bool tcp = true;
@@ -205,6 +205,9 @@ std::string Administrator::prepare(bool request_tcp, bool apply) {
     return "PREVIEW: mode=" + std::to_string(current) +
            ", TCP query=" + (tcp ? "available" : "unavailable") +
            "; no state-changing commands sent";
+  if (!clear_errors)
+    require((f.mode == 4 || f.mode == 5) && (current == 4 || current == 5),
+            "manual recovery required: enable-only preparation requires mode 4 or 5");
   if (!tcp) {
     require(request_tcp, "not in TCP mode; use --request-tcp while disabled, "
                          "or switch on teach pendant");
@@ -219,15 +222,16 @@ std::string Administrator::prepare(bool request_tcp, bool apply) {
   require(current != 3,
           "robot is unpowered; PowerOn is not performed automatically");
   stationary();
-  require(call("ClearError()").empty(), "unexpected ClearError payload");
+  if (clear_errors)
+    require(call("ClearError()").empty(), "unexpected ClearError payload");
   waitMode([](uint64_t m) { return m == 4 || m == 5; });
   if (mode() == 4) {
     stationary();
     require(call("EnableRobot()").empty(), "unexpected EnableRobot payload");
   }
   waitMode([](uint64_t m) { return m == 5; });
-  return "READY: TCP commands available, errors cleared, mode=5 enabled and "
-         "idle; payload settings unchanged";
+  return clear_errors ? "READY: TCP commands available, errors cleared, mode=5 enabled and idle; payload settings unchanged"
+                      : "READY: TCP commands available, mode=5 enabled and idle; no clear requested";
 }
 Capture collect(const Settings &s, Reader read,
                 const std::filesystem::path &directory,

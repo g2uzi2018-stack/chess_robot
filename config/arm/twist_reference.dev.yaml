@@ -1,0 +1,11 @@
+# 开发入口使用的腕部零扭参考。现场原位确认及配对反馈见 runs/dev-reference-n3dljer4/commissioning.json。
+chess_robot_arm:
+  ros__parameters:
+    reference:
+      joint_positions_rad:
+      - 1.3350065846029107
+      - 0.2987161481351161
+      - 1.456496338343745
+      - -0.17973440404690558
+      - -1.5708983107734094
+      - -0.3080533783368955

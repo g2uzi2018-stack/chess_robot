@@ -1,7 +1,60 @@
 # 排一行演示与设备恢复
 
 以下入口从 Jetson 项目根目录执行，开发构建见根 README。
-源码归属为 chess_robot_tasks；入口仍使用现有 chess-robot-arm-contact-2mm-20261105.service，其安装和存档没有随目录整理切换。
+源码归属为 chess_robot_tasks；日常仍沿用现有 `chess-robot-arm-contact-2mm-20261105.service`，其已加载服务、冻结安装与 `.runtime/` 存档没有随目录整理切换。
+
+## 开发版整套实机排棋
+
+从项目根目录运行。开发版在本机 ROS domain 92 中使用 `install/dev` 的统一接口。先正常退出占用机械臂、夹爪和相机的其他会话。
+
+```bash
+bash src/chess_robot_tasks/scripts/run_dev_site.sh check
+bash src/chess_robot_tasks/scripts/run_dev_site.sh start
+# 桌面就绪、空爪、手已移开，且操作者确认存档后无未观测运动时执行
+bash src/chess_robot_tasks/scripts/run_dev_site.sh row --workspace-ready --no-unobserved-motion
+```
+
+`start` 拉起独立的用户服务，相机使用安装配置的手动曝光，夹爪启用真实 TCP 透传命令，网页使用回环地址 8088、8089。机械臂启动时使用显式恢复，业务由 `row` 发起。它先调用 `startup prepare` 检查停稳反馈、恢复参考，按需使能、初始化并张开夹爪、回 Home，再按 `config/pick/demo.row.live.json` 扫描、抓放并复核。若已经有有效参考，可省略停机历史声明。请按当前现场事实传入声明。
+
+使能阶段若报 `Control Mode Is Not Tcp`，可在机械臂下使能、停稳后从 Jetson 远程切换。先交接控制连接，待 `RequestControl()` 成功并读回 `0,{4},RobotMode();`，再按上面的启动步骤运行。若同时出现 `checkpoint is dirty`，仍须单独处理停姿存档。[TCP 控制模式切换](arm-maintenance.md#requestcontrol)
+
+### 现场监督的强制回 Home 启动
+
+操作者确认夹爪空、整段关节回程畅通，腕部线缆允许回到标定零位，人员已离开运动区且实体急停有人值守时，可直接启动五子摆线。
+
+```bash
+bash src/chess_robot_tasks/scripts/run_dev_site.sh row --workspace-ready --force
+```
+
+`--force` 会按需拉起开发服务，读取停稳和夹爪反馈，将控制连接交给独立维护工具。控制柜须处于模式 4 或 5；模式 4 可按需申请 TCP 控制并使能。该入口保留控制柜故障。回程直接向控制柜发送正式 Home 六轴目标，使用维护配置中的速度和加速度（现场均为 5%）。回程跳过业务扭转历史和桌面路径规划，操作者须在运动前判断整段回程是否畅通。在 Home 容差内时省略该运动。
+
+历史检查点在 `runs/demo_startup_*/previous-arm-checkpoint.save` 归档。发出直接回程时，同目录保留 `direct-home-feedback.csv`。驱动接回控制后，以新鲜六轴反馈核对 Home 和开发标定参考，最大关节偏差须在 0.0005 rad 内。新零点存档完成后才开始扫描和抓放。回程结果不明会终止本次业务。日常摆线沿用已有参考时省略 `--force`。
+
+启动时会打印 `runs/dev-site-*` 目录。各节点的标准输出和错误写入其中的 `arm.log`、`gripper.log`、`vision.log`、`perception.log`、`renderer.log`、`panel.log` 和 `preview.log`。
+
+机械臂驱动选用与现场存档对应的已发布 URDF。入口检查 `config/pick/dev_site.yaml` 指定的摘要，并核对开发模型除夹爪网格路径外的全文件内容，以及全部引用网格。任务和场景使用开发模型，开发版使用现场标定的 `config/arm/twist_reference.dev.yaml` 核对腕部零扭姿态，运行时读回六轴参考参数。控制器按该基准身份验证和维护唯一的 `.runtime/arm-checkpoint.save`。识别使用同一配置选择的 FP32 分割和候选引擎。现场冻结服务继续保留原入口。
+
+排棋在独立的 `chess-robot-dev-row.service` 内执行。命令显示本轮 `runs/dev-row-*/operator.log`，退出码在同目录的 `exit-code`；准备结果在 `runs/demo_startup_*/startup-result.json`，抓放结果在打印的本轮目录下 `row/run-result.json`。SSH 断开或关闭日志窗口时服务仍可运行，先核对该 unit 和批次日志再作后续操作。现场紧急情况使用实体急停。
+
+开发版 `row` 默认启用 `config/pick/dev_site.yaml` 的 `row_speedups`。可重复传入 `--speedup` 以替换整组默认项，把默认列表设为空列表可恢复原流程。启用项记录在本轮 `run-result.json` 的 `demo_config.row_speedups`。
+
+| 选项 | 行为 |
+| --- | --- |
+| `--speedup startup` | 排棋进程启动时复用经新鲜反馈确认的已张空爪和正式 Home。夹爪开度和 Home 关节超出各自原容差时仍走原动作。前置设备准备和参考恢复照常执行。 |
+| `--speedup retreat` | 确认释放后，先沿原撤离方向到 `hover_tcp_base_z_m`（现场 140 mm），随后执行原到位和几何复核。如果未满足现有观察位姿容差，照常执行补偿移动。 |
+| `--speedup between-picks` | 从本轮上一枚已完成几何复核的空爪状态直达下一枚的观察位。首枚、原位复核占位棋子、恢复及重扫仍走原入口。直达只在明确几何拒绝、未发点、轨迹为空且已重新确认停稳时改走 Home。 |
+| `--speedup scan-order` | 按扫描配置的 `alternate_view_order` 访问相同的所有视角，补看仍按原配置顺序挑选。每个新行程由原规划器检查，拒绝后按原扫描故障流程收尾。 |
+| `--speedup guarded-moves` | 让机械臂在发点前检查实际轨迹的持物高度下限或补看走廊。需要当前安装和运行中的机械臂都提供 `/arm/move_guarded`，入口会在准备设备前查验。任务端继续监控持物、实时高度和新鲜反馈。 |
+
+变更机械臂接口后，在现场正常停机、相关进程退出后再构建 `chess_robot_interface` 和 `chess_robot_arm` 至 `install/dev`，并按本页入口启动开发版。旧版服务可运行 `startup`、`retreat`、`between-picks` 和 `scan-order`。已运行的驱动不会自行重新加载新构建。
+
+任务结束且设备适合正常停机时，从项目根运行：
+
+```bash
+bash src/chess_robot_tasks/scripts/run_dev_site.sh shutdown
+```
+
+该命令会执行既有空爪、Home 和停稳存档流程。看到 `POWER_OFF_READY` 后才能按现场流程断电。出现失败或物品仍在夹持时，按本轮日志和设备实况处置。
 
 ## 1 运行入口
 
@@ -38,9 +91,9 @@ bash src/chess_robot_tasks/scripts/run_speed_demo.sh row --workspace-ready
 
 1. **占位**：当前 row_occupied_policy=occupant_first。当前槽位占位者优先；标准位置且独立复核通过的棋子可计入完成。多重占位按现行流程选择后续空槽，不能用原来的 skip 说明代替它。
 2. **观察**：不明确时按 active_observation 的方向、偏移和高度范围补查；缺证据与明确占位分别处理。具体数值以所选 JSON 为准，不在文档另维护一套默认值。
-3. **近邻和朝向**：pick_neighbor_policy=finger_model 使用完整指体包络；空爪时按 pick_yaw_rechecks_deg 尝试配置朝向。最终下降重新核对当前测量和规划。
+3. **近邻和朝向**。五子摆线在 `demo.row.live.json` 中用 `pick_view_side_m` 设置中心观察正方形的完整边长，现场为 0.08 m。每帧把正方形和当前朝向下含误差余量的完整夹指轮廓分别投影到图像。未定位的检测框与其中任何一个相交都要复核，旧外接矩形的空角可放行。已定位邻棋继续按中心距和夹指方向检查。下降前仍有遮挡时，程序记录 `PICK_VIEW_RECHECK`，在已配置的重试次数内尝试下一个高位朝向，重新对准并采集新画面。
 4. **复核**：row_verification、pick_target_observation 和 target_recheck_attempts 分别定义对应窗口和次数。保留未完成和待确认结果，不以程序退出代替成功落位。
-5. **生效位置**：参数修改后核对实际进程读取值。扫描配置的 guard_file 与运行节点参数严格比较，部署未迁移前不能只改名守卫文件。
+5. **生效位置**：参数修改后核对实际进程读取值。`config/scan/scan.site.json` 中 `guard_file` 指向 `data/arm/table_contact_2mm.yaml`，`controller_guard_file` 必须与运行节点 `safety.model_file` 严格一致，部署未迁移前不能擅自修改冻结节点守卫路径。
 
 调度实现为 src/chess_robot_tasks/chess_robot_tasks 下的 demo.py、ros_io.py 和 startup.py。
 现行门限、等待与恢复条件以所选配置和上述源码为准。

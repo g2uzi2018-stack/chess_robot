@@ -20,20 +20,37 @@ bash tools/arm/build.sh
 
 ## 2 清错误、使能及 TCP 控制
 
+### RequestControl
+
+摆线或开局在使能阶段收到 `Control Mode Is Not Tcp` 时，可从 Jetson 请求控制柜切换到 TCP/IP 控制模式，无需打开 DobotStudio。厂商允许在机器人未上电（模式 3），或下使能（模式 4）且未暂停、未松抱闸时切换；开启手自动模式时也会拒绝请求。[厂商 V4 协议，第 2.1 节](../vendor/dobot/TCP-IP-V4.6.6-20260410-cn.pdf)
+
+**先交接连接。** 用实时反馈（端口 30004）核对机械臂状态。开发版运行时可在 domain 92 读取 `/arm/state`，并核对关节已经停稳。若 Dashboard 返回 `Connection refused, IP:Port has been occupied`，表示端口已被其他客户端占用。现场若由 `chess-robot-dev-arm.service` 占用，先确认业务任务已退出、机械臂停稳、参考已妥善存档，再由操作者独占维护窗口，停止该 arm 服务以释放连接。示教器或其他客户端占用时，应先与其操作者交接。
+
+**只切控制模式。** 取得独占连接后，在 Jetson 的 Dashboard 端口 29999 上发送指令。以下是现场模式 4 的命令与预期回包，在终端逐条执行：
+
 ```bash
-# 只检查，不发送清错/使能/模式切换命令
+printf '%s' 'RobotMode()' | nc -w 2 192.168.30.234 29999
+# Control Mode Is Not Tcp
+
+printf '%s' 'RequestControl()' | nc -w 2 192.168.30.234 29999
+# 0,{},RequestControl();
+
+printf '%s' 'RobotMode()' | nc -w 2 192.168.30.234 29999
+# 0,{4},RobotMode();
+```
+
+首次查询已返回正常模式值时可跳过切换。末次查询成功且仍为 4，说明控制柜已接受 TCP 指令，机械臂仍处于下使能状态。若切换回执丢失，先重新查询 `RobotMode()`；超时、占用或错误回包都不能作为切换成功的依据。模式 3 须按现场上电流程准备。开发版交接结束后运行 `bash src/chess_robot_tasks/scripts/run_dev_site.sh start` 恢复服务，再按摆棋入口核验参考、使能和停稳状态。[摆棋启动步骤](demo-speed.md#开发版整套实机排棋)
+
+**需要清错并使能时**，在独立维护窗口使用下列工具。无参数命令只做预检；第二条会改变设备状态：
+
+```bash
 bash tools/arm/arm_prepare.sh
-# 清错并使能；当前不是 TCP 时，在厂家允许的状态下尝试切换
 bash tools/arm/arm_prepare.sh --request-tcp --apply
 ```
 
-顺序：检查反馈和静止状态 → 必要时 RequestControl → ClearError → 检查错误已清除 →
-必要时 EnableRobot → 确认 mode=5 且静止。EnableRobot 不携带负载参数，沿用控制器设置。
+工具检查停稳反馈，必要时请求 TCP 控制，再执行 `ClearError()` 并检查告警；需要使能时发送 `EnableRobot()`，最后确认模式 5 且停稳。使能沿用控制器的负载设置。清错失败会终止流程。上电、解除暂停、松抱闸及急停复位由现场按相应流程处理。
 
-厂家 V4 协议规定 RequestControl 仅能在未上电或未使能等状态使用；已使能但不是 TCP 时，
-需要先在示教器下使能或手动切换。工具不会自行下使能、解除暂停、松抱闸、PowerOn 或复位急停。
-没有找到独立“在线模式”命令，因此不承诺切换 DobotStudio 的 UI 在线状态。
-清不掉的错误会报告失败，不会继续使能。TCP 未切好时保留 `Control Mode Is Not Tcp` 诊断。
+开发版摆线的 `--force` 交接控制连接后，调用 `arm_prepare.sh --request-tcp --no-clear --apply`。该组合只接受停稳的模式 4 或 5，跳过清错指令。回程、参考重建和存档位置见[现场监督的强制启动](demo-speed.md#现场监督的强制回-home-启动)。
 
 ## 3 独立回 Home
 

@@ -15,6 +15,7 @@ chess_robot_interface 接口索引
 
 动作 action/
   MoveArm.action：机械臂位姿运动、回 Home 及抓取流程的规划或执行。
+  MoveArmGuarded.action：附加实际计划轨迹 TCP 高度下限或观察走廊的位姿运动。
   MoveJoints.action：机械臂手动关节目标的规划或执行。
   MoveGripper.action：夹爪初始化、开合及夹持操作。
 

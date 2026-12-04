@@ -21,6 +21,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "srv/RestoreCheckpoint.srv"
   "srv/RestoreReference.srv"
   "action/MoveArm.action"
+  "action/MoveArmGuarded.action"
   "action/MoveGripper.action"
   "action/MoveJoints.action"
   DEPENDENCIES geometry_msgs std_msgs trajectory_msgs

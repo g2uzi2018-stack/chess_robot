@@ -10,6 +10,8 @@ import copy
 import hashlib
 from pathlib import Path
 
+ROW_SPEEDUPS = ('startup', 'retreat', 'between-picks', 'scan-order', 'guarded-moves')
+
 
 def distance(a, b):
     return math.dist(a, b)
@@ -33,15 +35,25 @@ def top_z(config, layers):
 
 
 def validate_config(config):
+    speedups = config.get('row_speedups', [])
+    if any(speedup not in ROW_SPEEDUPS for speedup in speedups) or (speedups and config.get('business_mode') != 'row'):
+        raise ValueError('speedups require row mode and a supported option')
     limit=32 if config.get('business_mode')=='row' else 8
     if config['schema'] != 'xiangqi_pick_stack_config/v1' or not 1 <= config['max_pieces'] <= limit:
         raise ValueError('expected v1 config and finite batch of 1..'+str(limit)+' pieces')
     if config.get('business_mode')=='row':
         if config.get('calibration_mode')!='supervised_flat_table':
             raise ValueError('row mode uses the empirically validated flat-table calibration')
+        if 'retreat' in speedups and not (config['nominal_pick_tcp_base_z_m'] < config['hover_tcp_base_z_m'] <= config['transfer_tcp_base_z_m']):
+            raise ValueError('direct release retreat requires the existing hover height between contact and transfer')
         policy=config.get('pick_neighbor_policy','radial')
         if policy not in ('radial','finger_model'):
             raise ValueError('unknown pick neighbor policy')
+        if 'pick_view_side_m' in config:
+            side = config['pick_view_side_m']
+            if (policy != 'finger_model' or not math.isfinite(side) or
+                    side < 2 * (config['measured']['piece_radius_m'] + config['descent_tolerance_m'])):
+                raise ValueError('pick view must cover the piece and alignment tolerance and use the finger model')
         yaws=config.get('pick_yaw_rechecks_deg',[])
         if len(yaws)>2 or len(set(yaws))!=len(yaws) or any(yaw not in (-90,90) for yaw in yaws):
             raise ValueError('pick yaw rechecks are limited to distinct +/-90 degree world-Z rotations')
@@ -351,6 +363,10 @@ class TargetRecheckRequired(RuntimeError):
         self.measurement=measurement
 
 
+class PickViewRecheckRequired(RuntimeError):
+    """The final empty-gripper view was occluded before sending the descent goal."""
+
+
 class PickPlanRejected(RuntimeError):
     """A completed empty-gripper descent request was rejected before execution."""
 
@@ -390,7 +406,11 @@ class Demo:
         # Startup deliberately releases a previous grip before any Home motion.
         io.open_startup()
         self.object_state = 'empty'
-        self.return_home(io, 'HOME_START')
+        if 'startup' in self.c.get('row_speedups', []):
+            self.phase('HOME_START')
+            io.home(reuse_measured_home=True)
+        else:
+            self.return_home(io, 'HOME_START')
 
     def scan_workspace(self, io):
         self.phase('SCAN')
@@ -399,7 +419,7 @@ class Demo:
             raise RuntimeError('scan did not return Home and prove measured stop')
         return scan['target_hypotheses']
 
-    def grasp_piece(self, io, candidates):
+    def grasp_piece(self, io, candidates, *, direct_pick=False):
         row=self.c.get('business_mode')=='row'
         row_index=getattr(self,'slot_index',self.layers)
         destination=ordered_row_slots(self.c)[row_index] if row else None
@@ -417,7 +437,10 @@ class Demo:
         self.phase('SELECT',**selection)
         # Coarse point used only for the calibrated observation pose.
         observe = target_poses(self.c, seed, row_index if row else self.layers)['observe']
-        io.move('PREGRASP', observe, 'empty')
+        if direct_pick:
+            io.direct_row_pick_view(observe)
+        else:
+            io.move('PREGRASP', observe, 'empty')
         self.phase('REOBSERVE')
         measured = None
         observation_errors=('unlocated/incomplete observation in target view',
@@ -492,8 +515,9 @@ class Demo:
                 self.phase('TARGET_ALIGNMENT_RECHECK',attempt=realignment+1,
                     prior_position_m=p,latest_position_m=changed.measurement['base_surface_center_m'])
                 measured=dict(changed.measurement,scan_target_id=seed['scan_target_id'])
-            except PickPlanRejected as error:
-                self.phase('PICK_PLAN_RECHECK',attempt=realignment+1,reason=str(error))
+            except (PickPlanRejected, PickViewRecheckRequired) as error:
+                phase = 'PICK_VIEW_RECHECK' if isinstance(error, PickViewRecheckRequired) else 'PICK_PLAN_RECHECK'
+                self.phase(phase,attempt=realignment+1,reason=str(error))
                 if realignment==rechecks:
                     raise TargetUnavailable(seed) from error
                 io.try_next_pick_orientation(measured)
@@ -908,7 +932,10 @@ class RowDemo(Demo):
         io.release()
         self.object_state='released_unverified'
         self.phase('WITHDRAW_ROW',slot_index=self.slot_index)
-        io.move('RETREAT',poses['preplace'],'released_unverified')
+        withdrawal = poses['preplace']
+        if 'retreat' in self.c.get('row_speedups', []):
+            withdrawal = [*slot, self.c['hover_tcp_base_z_m']]
+        io.move('RETREAT',withdrawal,'released_unverified')
         self.phase('VERIFY_ROW_PLACEMENT',slot_index=self.slot_index)
         try:
             measured=io.verify_row_placement(slot,self.source_measurement)
@@ -922,7 +949,7 @@ class RowDemo(Demo):
             self.slot_index+=1
             self.object_state='empty'
             self.phase('ROW_PLACEMENT_PENDING',reason=str(error))
-            return
+            return False
         placed_slot=self.slot_index
         self.placements.append(dict(slot_index=placed_slot,physical_slot_index=self.c['row_slot_order'][placed_slot],slot_xy_m=slot,
                                     source_position_m=source_position,measurement=measured))
@@ -931,6 +958,7 @@ class RowDemo(Demo):
         self.slot_index+=1
         self.object_state='empty'
         self.phase('ROW_PLACED',slot_index=placed_slot,measurement=measured)
+        return True
 
     def recheck_pending_slots(self, io):
         for pending in list(self.pending_slots):
@@ -967,9 +995,11 @@ class RowDemo(Demo):
             initial_layers=self.layers
             rechecked_skipped=False
             rescanned=False
+            verified_release = False
             while self.slot_index<self.c['max_pieces']:
                 if self.c.get('row_occupied_policy')=='skip' and any(
                         row_slot_occupied(self.c,p['base_surface_center_m'],ordered_row_slots(self.c)[self.slot_index]) for p in candidates):
+                    verified_release = False
                     slot=ordered_row_slots(self.c)[self.slot_index]
                     self.phase('CHECK_ROW_OCCUPANT',slot_index=self.slot_index,slot_xy_m=slot)
                     io.move('PREGRASP',[*slot,self.c['transfer_tcp_base_z_m']],'empty')
@@ -992,6 +1022,7 @@ class RowDemo(Demo):
                         continue
                     if not rescanned and self.unavailable and self.object_state=='empty':
                         rescanned=True
+                        verified_release = False
                         self.phase('ROW_RESCAN',unavailable_source_positions=self.unavailable,
                                    completed_placements=len(self.placements),prior_scan_unresolved=self.scan_unresolved)
                         self.return_home(io,'HOME_BEFORE_ROW_RESCAN')
@@ -1002,16 +1033,23 @@ class RowDemo(Demo):
                         continue
                     break
                 try:
-                    self.return_home(io,'HOME_BEFORE_ROW_PICK')
-                    if self.c.get('row_occupied_policy')!='skip' and self.verify_existing_piece(io,seed):
+                    check_existing = (self.c.get('row_occupied_policy')!='skip' and
+                        distance(seed['base_surface_center_m'][:2], ordered_row_slots(self.c)[self.slot_index])<=self.c['reassociate_radius_m'])
+                    direct_pick = (verified_release and self.object_state=='empty' and not check_existing and
+                                   'between-picks' in self.c.get('row_speedups', []))
+                    verified_release = False
+                    if not direct_pick:
+                        self.phase('HOME_BEFORE_ROW_PICK')
+                        io.home(reuse_verified_home=True)
+                    if check_existing and self.verify_existing_piece(io,seed):
                         self.update_unresolved(candidates)
                         continue
-                    source,poses=self.grasp_piece(io,available)
+                    source,poses=self.grasp_piece(io,available,direct_pick=direct_pick)
                 except TargetUnavailable as e:
                     self.unavailable.append(e.seed['base_surface_center_m'])
                     self.phase('TARGET_SKIPPED',search_seed=e.seed['scan_target_id'],reason=str(e))
                     continue
-                self.place_in_row(io,source,poses)
+                verified_release = self.place_in_row(io,source,poses)
                 self.update_unresolved(candidates)
             self.recheck_pending_slots(io)
             self.return_home(io)
@@ -1139,8 +1177,12 @@ def main():
     workspace.add_argument('--workspace-clear',action='store_true',help='confirm intended bare-table destinations and hands/ruler clear for this run')
     workspace.add_argument('--workspace-ready',action='store_true',help='row tabletop and hands clear; occupied destinations follow the configured skip policy')
     parser.add_argument('--authorization',help='record of explicit current-run physical authorization; not inferred from history')
+    parser.add_argument('--speedup', action='append', choices=ROW_SPEEDUPS, default=[],
+                        help='select an individual row optimization for this run; repeat to combine')
     args = parser.parse_args()
     config = json.loads(Path(args.config).read_text())
+    if args.speedup:
+        config['row_speedups'] = list(dict.fromkeys(args.speedup))
     if args.rehearse and config.get('business_mode')=='row':
         parser.error('row mode has no synthetic rehearsal dispatcher')
     if args.workspace_clear:

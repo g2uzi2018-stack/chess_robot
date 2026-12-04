@@ -14,6 +14,9 @@ from chess_robot_interface.msg import ArmState
 from chess_robot_interface.action import MoveArm
 from rosidl_runtime_py.convert import message_to_ordereddict as convert
 
+STATIONARY_SETTLE_NS = 600_000_000
+STATIONARY_SPEED_RAD_S = .002
+
 def stamp(m):return m.header.stamp.sec*10**9+m.header.stamp.nanosec
 def write(path,value):path.write_text(json.dumps(value,ensure_ascii=False,indent=2,allow_nan=False))
 def position(s):return np.array([s.tcp.pose.position.x,s.tcp.pose.position.y,s.tcp.pose.position.z])
@@ -154,6 +157,17 @@ class ScanLedger:
             self.targets.append(s)
         return dict(view_id=view['id'],independent_frames=len(frames),targets=summaries,unlocated_observations=unlocated,coverage_state='SEEN_UNRESOLVED' if unlocated or any(t['class_name']=='unknown' or t['position_state']!='stable_repeatability_only' for t in summaries) else 'OBSERVED_VALID_CANDIDATES_ONLY',all_physical_objects_confirmed=False)
 
+def ordered_scan_views(config):
+    views = config['views']
+    order = config.get('view_order')
+    if order is None:
+        return views
+    by_id = {view['id']: view for view in views}
+    if len(by_id)!=len(views) or len(order)!=len(views) or set(order)!=set(by_id):
+        raise ValueError('scan view order must visit every configured view exactly once')
+    return [by_id[view_id] for view_id in order]
+
+
 class Controller:
     def __init__(self,config,out,execute,node_name='xiangqi_scan_controller'):
         self.c=config;self.out=out;self.execute=execute;self.n=rclpy.create_node(node_name)
@@ -178,8 +192,12 @@ class Controller:
         context = {key: value for key, value in details.items()
                    if value is None or isinstance(value, (str, int, float, bool))}
         context.update(task_id=self.report['scan_id'], run_dir=str(self.out))
-        getattr(self.n.get_logger(), level)(
-            event+' '+json.dumps(context, ensure_ascii=False, separators=(',', ':')))
+        message = event+' '+json.dumps(context, ensure_ascii=False, separators=(',', ':'))
+        logger = self.n.get_logger()
+        if level == 'error':
+            logger.error(message)
+        else:
+            logger.info(message)
 
     def phase(self,phase,**kw):
         data=dict(scan_id=self.report['scan_id'],stamp_ns=self.now(),phase=phase,**kw)
@@ -213,7 +231,7 @@ class Controller:
             common=self.arm.keys()&self.joint.keys()
             if not common:
                 continue
-            # 摆线可核验缓存中的连续反馈，扫描仍从本次调用重新计时。
+            # 有可信起点时核验其后的连续反馈，包括同一站位的采图交接。
             timestamps=sorted(common) if history_start_ns is not None else [max(common)]
             for t in timestamps:
                 if history_start_ns is not None and t<history_start_ns:
@@ -225,10 +243,10 @@ class Controller:
                 age_limit_s=2. if history_start_ns is not None else .2
                 good=(0<=age_s<=age_limit_s and s.feedback_fresh and s.reference_valid
                       and not s.simulated and not s.busy and s.controller_mode==5
-                      and len(j.position)==len(j.velocity)==6 and max(map(abs,j.velocity))<=.002)
+                      and len(j.position)==len(j.velocity)==6 and max(map(abs,j.velocity))<=STATIONARY_SPEED_RAD_S)
                 if previous:
                     dt=(t-previous[0])*1e-9
-                    good=good and 0<dt<=.2 and max(abs(a-b) for a,b in zip(j.position,previous[1]))/dt<=.002
+                    good=good and 0<dt<=.2 and max(abs(a-b) for a,b in zip(j.position,previous[1]))/dt<=STATIONARY_SPEED_RAD_S
                 if anchor is not None:
                     good=good and max(abs(a-b) for a,b in zip(j.position,anchor))<=.001
                 if not good:
@@ -237,7 +255,7 @@ class Controller:
                     start=t
                     anchor=list(j.position)
                 previous=t,list(j.position)
-                if start is not None and (t-start)*1e-9>=.6 and age_s<=.2 and t==max(common):
+                if start is not None and t-start>=STATIONARY_SETTLE_NS and age_s<=.2 and t==max(common):
                     self.report['physical_stop_confirmed']=True
                     if history_start_ns is not None:
                         self.report.setdefault('stationary_waits',[]).append(dict(
@@ -264,7 +282,8 @@ class Controller:
         assert vs[0].type==3 and abs(vs[0].double_value-self.c['expected_approach_clearance_m'])<1e-9,'clearance changed'
         assert list(vs[1].double_array_value)==[0.,0.,.2],'TCP translation changed'
         assert np.allclose(vs[2].double_array_value,[math.pi/2,-math.pi/2,0],atol=1e-9),'TCP rotation changed'
-        assert vs[3].string_value==self.c['guard_file'] and not vs[4].bool_value,'guard or motion policy changed'
+        expected_controller_guard=self.c.get('controller_guard_file', self.c['guard_file'])
+        assert vs[3].string_value==expected_controller_guard and not vs[4].bool_value,'guard or motion policy changed'
         for path,digest in self.c['source_sha256'].items():assert hashlib.sha256(Path(path).read_bytes()).hexdigest()==digest,'model/config changed: '+path
     def action(self,view,plan):
         if not self.report['physical_stop_confirmed']:self.stopped()
@@ -280,6 +299,15 @@ class Controller:
             g.target.pose.position.x,g.target.pose.position.y,g.target.pose.position.z=p
             g.target.pose.orientation.x,g.target.pose.orientation.y,g.target.pose.orientation.z,g.target.pose.orientation.w=view['tcp_quaternion_xyzw']
         self.phase('PLAN' if plan else 'MOVE',view_id=view['id'])
+        # Parameter checks and logging can outlive the first stopped sample.
+        # The embedded scanner's spin also rechecks its owner's gripper and abort.
+        self.spin()
+        latest,latest_joint=self.pair()
+        if (self.abort or not latest.feedback_fresh or not latest.reference_valid or latest.simulated
+                or latest.busy or latest.controller_mode!=5 or not 0<=(self.now()-stamp(latest))*1e-9<=.2
+                or max(map(abs,latest_joint.velocity))>.002
+                or max(abs(a-b) for a,b in zip(j.position,latest_joint.position))>.001):
+            raise RuntimeError('扫描动作发送前参考、停姿或中止状态改变')
         self.pending=self.client.send_goal_async(g);self.goal=self.wait(self.pending,8);self.pending=None
         assert self.goal.accepted,'arm rejected goal'
         self.terminal=self.goal.get_result_async()
@@ -292,6 +320,7 @@ class Controller:
             self.arrived_ns=self.now()
             assert reply.result.final_tcp_valid,'invalid measured final TCP'
             s,j,t=self.stopped()
+            self.view_stop_positions=tuple(j.position)
             if view['id']!='home':
                 assert np.linalg.norm(position(s)-view['tcp_position_m'])<=self.c['position_tolerance_m'],'measured final TCP position mismatch'
                 q=s.tcp.pose.orientation;actual=np.array([q.x,q.y,q.z,q.w]);target=np.array(view['tcp_quaternion_xyzw'])
@@ -386,6 +415,7 @@ class Controller:
     def run(self):
         try:
             self.phase('PRECHECK');assert len(self.c['views'])<=17 and self.c['table_z_m']==-.01
+            views=ordered_scan_views(self.c)
             assert self.client.wait_for_server(timeout_sec=5),'arm action unavailable'
             self.stopped();self.check_parameters()
             # Require live camera/scene before initiating any physical motion.
@@ -395,7 +425,7 @@ class Controller:
                 if self.scene and self.scene[-1].get('base_transform_valid') and 0<=(self.now()-self.scene[-1]['stamp_ns'])*1e-9<=.5:break
             else:raise RuntimeError('fresh qualified scene unavailable')
             initial=[dict(id='home')] if self.c.get('initial_home',True) else []
-            for v in initial+self.c['views']:
+            for v in initial+views:
                 self.action(v,not self.execute)
                 if self.execute:
                     if v['id']!='home':
@@ -411,8 +441,13 @@ class Controller:
             self.report['completion_reason']='finite scan sequence completed; physical coverage/identity not fully verified' if self.execute else 'current-start plans only; no movement'
             self.phase(self.report['status'])
         except BaseException as e:
-            self.report['status']='FAULT';self.report['error']=str(e);self.phase('FAULT',reason=str(e))
-            self.cancel_owned()
+            self.report['status']='FAULT';self.report['error']=str(e)
+            try:
+                self.phase('FAULT',reason=str(e))
+            except Exception as log_error:
+                self.report['fault_log_error']=str(log_error)
+            finally:
+                self.cancel_owned()
         finally:
             self.report.update(ended_ns=self.now(),target_hypotheses=self.ledger.targets,unique_physical_target_count=None,physical_coverage_fraction=None)
             write(self.out/'scan-result.json',self.report)
