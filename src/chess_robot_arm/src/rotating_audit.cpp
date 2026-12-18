@@ -16,9 +16,9 @@ AuditDirectory::AuditDirectory(const std::string &path) {
   if(::flock(fd_,LOCK_EX|LOCK_NB)!=0){::close(fd_);fd_=-1;throw Failure(BUSY,"audit directory already has a writer");}
 }
 AuditDirectory::~AuditDirectory(){if(fd_>=0){::flock(fd_,LOCK_UN);::close(fd_);}}
-RotatingAudit::RotatingAudit(std::string path,size_t maximum,size_t keep,std::string header)
+RotatingAudit::RotatingAudit(std::string path,int64_t maximum,int64_t keep,std::string header)
     :path_(std::move(path)),header_(std::move(header)),maximum_(maximum),keep_(keep) {
-  if(keep<1 || keep>128 || maximum<1448 || maximum>1024ULL*1024*1024 || header_.size()>=maximum)
+  if (maximum <= 0 || keep <= 0)
     throw std::runtime_error("invalid rotating audit bounds");
   worker_=std::thread([this]{run();});
 }

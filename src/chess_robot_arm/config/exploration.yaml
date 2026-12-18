@@ -5,7 +5,7 @@ chess_robot_arm:
   ros__parameters:
     backend: exploration
     hardware:
-      enable: false             # 执行开关；还受 motion.paused 和几何模型等现有条件约束
+      enable: false             # 执行开关；启用需配置几何模型
     approach_clearance_m: 0.05   # 预抓/撤离相对目标的基座 +Z 偏移，米
     planning_timeout_s: 60.0    # 规划时间预算，秒
     sampling:
@@ -25,7 +25,7 @@ chess_robot_arm:
       outer: {speed_rad_s: 0.708, acceleration_rad_s2: 1.416}
       full: {speed_rad_s: 0.708, acceleration_rad_s2: 1.416}
     exploration:
-      stages: [low, high, near, inner, middle, outer, full] # 各档范围按此顺序加载，不能逐档缩小
+      stages: [low, high, near, inner, middle, outer, full] # 按档名加载对应范围，各档独立配置
       # tcp_radius_m：工具相对日常 Home 的距离上限，米。
       # joint_radius_rad：各关节相对日常 Home 的偏差上限，弧度。
       # twist_limit_rad：本档净扭转绝对值和总扭转的共同上限，弧度。

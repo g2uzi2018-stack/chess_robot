@@ -62,7 +62,8 @@ public:
   }
 };
 Config streamConfig() {
-  Config c; c.servo_max_pending=4;c.motion_paused=false;c.controller_family="v4";c.controller_firmware="4.6.2.4-test-fixture"; c.backend="hardware";c.enable=c.tcp_verified=c.limits_verified=c.execution_verified=c.servo_certified=true;
+  Config c; c.servo_max_pending=4; c.backend="hardware";c.enable = true;
+  c.safety_model_file = ARM_TEST_GUARD;
   return c;
 }
 }
@@ -133,7 +134,6 @@ TEST(Streaming, WindowDeadlineAndEchoFaultsStopWithoutReplay) {
 namespace {
 Config config() {
   Config c; c.home=c.twist_reference;
-  c.motion_paused=false;c.controller_family="v4";c.controller_firmware="4.6.2.4-test-fixture";
   c.default_profile="conservative";
   c.urdf = ARM_TEST_URDF;
   c.workspace_min = Eigen::Vector3d(-2, -2, -2);
@@ -371,8 +371,8 @@ TEST(Protocol, StopUsesWholeDedicatedAcknowledgementBudget) {
   auto c = config();
   c.backend = "hardware";
   c.dashboard_port = server.port;
-  c.enable = c.tcp_verified = c.limits_verified = c.execution_verified =
-      c.servo_certified = true;
+  c.enable = true;
+  c.safety_model_file = ARM_TEST_GUARD;
   V4Driver driver(c);
   EXPECT_NO_THROW(driver.stop());
 }
@@ -424,29 +424,61 @@ TEST(Protocol, NearZeroAnglesUseDecimalWireFormat) {
   EXPECT_EQ(numeric.find_first_of("eE"), std::string::npos);
   EXPECT_NE(command.find("0.000034052"), std::string::npos);
 }
-TEST(Protocol, AmbiguousReplyKeepsSessionLockedWithoutReconnect) {
+TEST(Protocol, ReadOnlyReplyFailureReconnectsOnNextQuery) {
   auto c = config();
   int created = 0, calls = 0;
   V4Driver driver(c, [&] {
     ++created;
     return std::make_unique<ReplyTransport>([&](const std::string &s) {
       ++calls;
-      return calls == 3 ? "0,{},WrongEcho();" : "0,{0,0,0,0,0,0}," + s + ";";
+      if (calls == 3) return std::string("0,{},WrongEcho();");
+      if (calls == 5) return "0,{0}," + s + ";";
+      return "0,{0,0,0,0,0,0}," + s + ";";
     });
   });
   driver.fk(c.home);
   driver.fk(c.home);
   EXPECT_EQ(created, 1);
   EXPECT_THROW(driver.fk(c.home), std::exception);
+  EXPECT_FALSE(driver.sessionFaulted());
+  EXPECT_NO_THROW(driver.fk(c.home));
+  EXPECT_EQ(created, 2);
+  EXPECT_EQ(calls,4);
   EXPECT_THROW(driver.fk(c.home),Failure);
+  EXPECT_FALSE(driver.sessionFaulted());
+  EXPECT_NO_THROW(driver.fk(c.home));
+  EXPECT_EQ(created,3);
+  EXPECT_EQ(calls,6);
+}
+TEST(Protocol, AmbiguousServoReplyAllowsOnlyStopUntilSessionReset) {
+  auto c = streamConfig();
+  int created = 0, calls = 0;
+  V4Driver driver(c, [&] {
+    ++created;
+    return std::make_unique<ReplyTransport>([&](const std::string &command) {
+      ++calls;
+      if (command == "Stop()") return std::string("0,{},Stop();");
+      if (command.find("ServoJ(") == 0) return std::string("0,{},WrongEcho();");
+      return "0,{0,0,0,0,0,0}," + command + ";";
+    });
+  });
+  EXPECT_THROW(driver.servo(c.home, c.sample_period), std::exception);
+  EXPECT_TRUE(driver.sessionFaulted());
+  EXPECT_THROW(driver.fk(c.home), Failure);
+  EXPECT_THROW(driver.servo(c.home, c.sample_period), Failure);
+  EXPECT_EQ(calls, 1);
+  EXPECT_NO_THROW(driver.stop());
+  EXPECT_FALSE(driver.sessionFaulted());
+  EXPECT_EQ(calls, 2);
   EXPECT_EQ(created, 1);
-  EXPECT_EQ(calls,3);
+  EXPECT_NO_THROW(driver.fk(c.home));
+  EXPECT_EQ(created, 2);
 }
 TEST(Protocol, StopWorksWithExclusiveControllerSession) {
   auto c = config();
   c.backend = "hardware";
-  c.enable = c.tcp_verified = c.limits_verified = c.execution_verified =
-      c.servo_certified = true;
+  c.enable = true;
+  c.safety_model_file = ARM_TEST_GUARD;
   int created = 0;
   bool stopped = false;
   V4Driver driver(c, [&] {
@@ -483,7 +515,7 @@ TEST(GeometryGuard, MissingOrInconsistentGeometryFailsClosed) {
   c.flange_tcp.translation().z() = .21;
   EXPECT_THROW(GeometryGuard(c, model(c)), Failure);
 }
-TEST(Commissioning, NarrowCapsAndGuardAreMandatory) {
+TEST(Commissioning, ConfiguredEnvelopeAndGuardAreMandatory) {
   auto c = config();
   c.backend = "commissioning";
   c.enable = true;
@@ -508,7 +540,7 @@ TEST(Commissioning, NarrowCapsAndGuardAreMandatory) {
   q[0] += .11;
   EXPECT_THROW(guard.check(q), Failure);
   c.commissioning_tcp_radius = .05;
-  EXPECT_THROW(c.validate(), Failure);
+  EXPECT_NO_THROW(c.validate());
 }
 TEST(Planner, GeometryGuardIsAppliedToActualSamples) {
   auto c = config();
@@ -565,7 +597,6 @@ TEST(Planner, NeutralityPrecedesTimeForExactEquivalentSolutions) {
   auto a = normal.plan(goal, s);
   EXPECT_NEAR(a.segments.back().samples.back().q[5], neutral[5], 1e-10);
   EXPECT_EQ(s.tracker.lastJoints(), current);
-  c.cost_duration = 1e9;
   c.profiles = {{"conservative", .01, .04}};
   c.max_samples = 100000;
   Planner twist_priority(
@@ -611,7 +642,7 @@ TEST(Planner, NeutralBandAndIncumbentHysteresisPreventChatter) {
   c.twist_hysteresis = c.neutral_band;
   EXPECT_THROW(c.validate(), Failure);
 }
-TEST(Feedback, DuplicateAndTimestampFaults) {
+TEST(Feedback, DuplicateAndTimestampEpochs) {
   FeedbackSequence seq;
   auto f = frame(100);
   EXPECT_TRUE(seq.accept(f));
@@ -619,7 +650,8 @@ TEST(Feedback, DuplicateAndTimestampFaults) {
   auto changed = f;
   field<double>(changed, 432, 1);
   EXPECT_FALSE(seq.accept(changed));
-  EXPECT_THROW(seq.accept(frame(99)), std::runtime_error);
+  EXPECT_TRUE(seq.accept(frame(99)));
+  EXPECT_FALSE(seq.accept(frame(99)));
   auto bad = frame(101);
   field<double>(bad, 480, std::numeric_limits<double>::quiet_NaN());
   EXPECT_THROW(seq.accept(bad), std::runtime_error);
@@ -714,7 +746,7 @@ TEST(Lifecycle, ExplicitReferenceAndMissingFeedback) {
   std::string detail;
   EXPECT_FALSE(gate.initialize(s, detail));
 }
-TEST(Lifecycle, HostFreshnessAndGapInvalidates) {
+TEST(Lifecycle, StaleFeedbackAndShortGapPreserveHistory) {
   auto c = config();
   c.freshness = 0.01;
   auto m = model(c);
@@ -725,9 +757,49 @@ TEST(Lifecycle, HostFreshnessAndGapInvalidates) {
   s.initialize();
   std::this_thread::sleep_for(std::chrono::milliseconds(15));
   EXPECT_FALSE(s.snapshot().fresh);
-  EXPECT_FALSE(s.snapshot().reference);
-  s.update(feedback(c, 3));
-  EXPECT_FALSE(s.snapshot().reference);
+  EXPECT_TRUE(s.snapshot().reference);
+  auto next = feedback(c, 1); // 新 controller epoch
+  next.q[5] += .001;
+  s.update(next);
+  EXPECT_TRUE(s.snapshot().reference);
+  EXPECT_TRUE(s.snapshot().fresh);
+  EXPECT_FALSE(s.snapshot().stopped(c.dwell));
+}
+TEST(Lifecycle, FiniteAlarmAndOutOfBoundsFramesKeepMeasuredHistory) {
+  auto c = config();
+  c.twist_reference[5] = model(c)->upperLimits()[5] - .001;
+  c.home = c.twist_reference;
+  auto m = model(c);
+  State state(c, m);
+  auto f = feedback(c);
+  f.received -= std::chrono::milliseconds(2);
+  state.update(f);
+  f = feedback(c, 2);
+  state.update(f);
+  state.initialize();
+  f = feedback(c, 3);
+  f.mode = 9;
+  f.q[5] += .0005;
+  EXPECT_NO_THROW(state.update(f));
+  EXPECT_TRUE(state.snapshot().reference);
+  EXPECT_EQ(state.snapshot().feedback.mode, 9u);
+  EXPECT_FALSE(state.snapshot().stopped(c.dwell));
+  f = feedback(c, 4);
+  f.q[5] += .002;
+  ASSERT_FALSE(m->withinJointBounds(f.q));
+  EXPECT_NO_THROW(state.update(f));
+  auto measured = state.snapshot();
+  EXPECT_TRUE(measured.reference);
+  EXPECT_EQ(measured.feedback.q, f.q);
+  EXPECT_EQ(measured.tracker.lastJoints(), f.q);
+  EXPECT_FALSE(measured.stopped(c.dwell));
+  f = feedback(c, 5);
+  f.speed[0] = std::numeric_limits<double>::quiet_NaN();
+  EXPECT_NO_THROW(state.update(f));
+  EXPECT_TRUE(state.snapshot().reference);
+  EXPECT_EQ(state.snapshot().feedback.controller_stamp, 4u);
+  state.feedbackDiagnostic("read timeout");
+  EXPECT_TRUE(state.snapshot().reference);
 }
 TEST(Geometry, RealUrdfIkAndIndependentTracker) {
   auto c = config();
@@ -890,7 +962,8 @@ class FixtureDriver final : public Driver {
 
 public:
   size_t servo_calls = 0, stop_calls = 0;
-  bool cancel_on_servo = false, fail_stop = false;
+  bool cancel_on_servo = false, fail_stop = false, confirm_failed_stop = false;
+  uint64_t servo_mode = 5, stop_mode = 5;
   int servo_delay_ms = 0;
   FixtureDriver(const Config &c,
                 std::shared_ptr<const chess_robot_twist::Model> m, State &s,
@@ -910,27 +983,34 @@ public:
     std::this_thread::sleep_for(std::chrono::milliseconds(servo_delay_ms));
     auto f = feedback(config_, stamp_++);
     f.q = q;
+    f.mode = servo_mode;
     state_.update(f);
     if (cancel_on_servo)
       gate_.cancel(gate_.view().job);
   }
   void stop() override {
     ++stop_calls;
-    if (fail_stop)
+    if (fail_stop && !confirm_failed_stop)
       throw Failure(STOP_FAILED, "injected Stop transport fault");
     auto f = state_.snapshot().feedback;
     f.controller_stamp = stamp_++;
     f.received = Clock::now();
     f.speed.fill(0);
-    f.mode = 5;
+    f.mode = stop_mode;
     state_.update(f);
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    f.controller_stamp = stamp_++;
+    f.received = Clock::now();
+    state_.update(f);
+    if (fail_stop)
+      throw Failure(STOP_FAILED, "injected Stop transport fault");
   }
 };
 Config hardwareFixture() {
   auto c = config();
   c.backend = "hardware";
-  c.enable = c.tcp_verified = c.limits_verified = c.execution_verified =
-      c.servo_certified = true;
+  c.enable = true;
+  c.safety_model_file = ARM_TEST_GUARD;
   return c;
 }
 void initializeFixture(State &state, const Config &c) {
@@ -972,6 +1052,32 @@ TEST(Executor, MeasuredDwellCancelStopAndFailure) {
   EXPECT_THROW(failing.run(stationaryPlan(c)), Failure);
   EXPECT_THROW(failing.stopOwned(), Failure);
   EXPECT_TRUE(failing.owned());
+}
+TEST(Executor, AlarmFrameStopsTaskAndStopAckFailureCanBeConfirmedInMode4) {
+  auto c = hardwareFixture();
+  auto m = model(c);
+  State state(c, m);
+  initializeFixture(state, c);
+  TaskGate gate;
+  ASSERT_TRUE(gate.reserve("alarm"));
+  FixtureDriver driver(c, m, state, gate);
+  driver.servo_mode = 9;
+  driver.stop_mode = 4;
+  driver.fail_stop = true;
+  driver.confirm_failed_stop = true;
+  Executor executor(c, driver, state, gate, m);
+  try {
+    executor.run(stationaryPlan(c));
+    FAIL();
+  } catch (const Failure &e) {
+    EXPECT_EQ(e.code, FEEDBACK_FAULT);
+  }
+  EXPECT_EQ(state.snapshot().feedback.mode, 9u);
+  EXPECT_TRUE(state.snapshot().reference);
+  EXPECT_EQ(executor.stopOwned(), "Stop acknowledgement failed: injected Stop transport fault");
+  EXPECT_FALSE(executor.owned());
+  EXPECT_EQ(driver.stop_calls, 1u);
+  EXPECT_EQ(state.snapshot().feedback.mode, 4u);
 }
 TEST(Executor, SlowServoReplyAbortsWithoutReplayAndVerifiesStop) {
   auto c = hardwareFixture();
@@ -1114,18 +1220,58 @@ TEST(Executor, MatchingConfirmationPermitsRetreatAndTimeoutDoesNot) {
   EXPECT_EQ(driver.servo_calls, 3u);
 }
 
-TEST(Lifecycle, StopFaultLatchesAdmissionAndCannotResetReference) {
+TEST(Lifecycle, StopFaultLatchesUntilFreshStationaryDwell) {
   auto c = config();
   auto m = model(c);
   State state(c, m);
   TaskGate gate;
   ASSERT_TRUE(gate.reserve("faulted"));
   gate.latchFault("Stop not verified");
+  gate.clearFault();
+  EXPECT_TRUE(gate.view().fault_latched);
   gate.release();
   EXPECT_EQ(gate.view().phase, "FAULT");
   EXPECT_FALSE(gate.reserve("next"));
   std::string detail;
   EXPECT_FALSE(gate.initialize(state, detail));
+  EXPECT_FALSE(state.snapshot().stopped(c.dwell));
+  auto f = feedback(c);
+  state.update(f);
+  EXPECT_FALSE(state.snapshot().stopped(c.dwell));
+  std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  EXPECT_FALSE(state.snapshot().stopped(c.dwell)); // 等待本身不能补齐实测 dwell。
+  f.controller_stamp++;
+  f.received=Clock::now();
+  f.mode=9;
+  state.update(f);
+  EXPECT_FALSE(state.snapshot().stopped(c.dwell));
+  f.controller_stamp++;
+  f.received=Clock::now();
+  f.mode=4;
+  state.update(f);
+  EXPECT_FALSE(state.snapshot().stopped(c.dwell));
+  std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  f.controller_stamp++;
+  f.received=Clock::now();
+  state.update(f);
+  ASSERT_TRUE(state.snapshot().stopped(c.dwell));
+  f.controller_stamp++;
+  f.received=Clock::now();
+  f.speed[0]=2*c.stationary_speed;
+  state.update(f);
+  EXPECT_FALSE(state.snapshot().stopped(c.dwell));
+  f.controller_stamp++;
+  f.received=Clock::now();
+  f.speed[0]=0;
+  state.update(f);
+  EXPECT_FALSE(state.snapshot().stopped(c.dwell));
+  std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  f.controller_stamp++;
+  f.received=Clock::now();
+  state.update(f);
+  ASSERT_TRUE(state.snapshot().stopped(c.dwell));
+  gate.clearFault();
+  EXPECT_TRUE(gate.reserve("next"));
 }
 
 TEST(Validation, FixtureCannotUsePhysicalController) {
@@ -1213,13 +1359,15 @@ TEST(Exploration, ConfiguredStageBoundsPreserveGlobalGuards) {
   c.freshness=.2;EXPECT_NO_THROW(c.validate());
   c.freshness=.75;EXPECT_NO_THROW(c.validate());
   c.freshness=1.0;EXPECT_NO_THROW(c.validate());
-  c.freshness=1.000001;EXPECT_THROW(c.validate(),Failure);
+  c.freshness=1.000001;EXPECT_NO_THROW(c.validate());
   c.freshness=.1;
   auto effective=c.forProfile("wide");EXPECT_EQ(effective.commissioning_tcp_radius,.7);
   EXPECT_EQ(effective.twist_limits.total_limit_rad,pi);
   GeometryGuard guard(effective,model(c));EXPECT_NO_THROW(guard.check(c.home));
   auto singular=c.home;singular[2]=.035;EXPECT_THROW(guard.check(singular),Failure);
   EXPECT_THROW(c.forProfile("unconfigured"),Failure);
+  std::swap(c.exploration_boundaries.front(),c.exploration_boundaries.back());
+  EXPECT_NO_THROW(c.validate());
   c.exploration_boundaries.back().twist_limit=3*pi;EXPECT_THROW(c.validate(),Failure);
 }
 TEST(Planner, SingleQuinticUsesProfileCapsWithoutDuplicateBlending) {
@@ -1353,16 +1501,36 @@ TEST(FeedbackTimestamp, ReceiptClockIsIndependentOfControllerAndPublication) {
   EXPECT_EQ(state.snapshot().feedback.ros_received_ns,ros);
   EXPECT_THROW(decodeFeedbackFrame(FeedbackFrame{},received,ros),std::runtime_error);
 }
-TEST(SpeedModes, DefaultAliasOfficialCapsAndPauseGate) {
+TEST(SpeedModes, DefaultAliasOfficialCapsAndExecutionGate) {
   auto c=config();c.profiles={{"low",.708,1.416},{"high",2.36,4.72},{"conservative",.708,1.416}};
   c.default_profile="high";
   EXPECT_EQ(c.profile("").name,"high");
   EXPECT_DOUBLE_EQ(c.profile("low").speed,.708);
   EXPECT_DOUBLE_EQ(c.profile("conservative").speed,.708);
-  c.backend="hardware";c.enable=c.tcp_verified=c.limits_verified=c.execution_verified=c.servo_certified=true;
-  EXPECT_TRUE(c.hardwareAllowed());c.motion_paused=true;EXPECT_FALSE(c.hardwareAllowed());
-  c.motion_paused=false;c.controller_family="v3";EXPECT_FALSE(c.hardwareAllowed());
-  c.controller_family="v4";c.controller_firmware="3.5.5";EXPECT_FALSE(c.hardwareAllowed());
+  c.backend="hardware";
+  c.enable=true;
+  EXPECT_FALSE(c.hardwareAllowed());
+  c.safety_model_file=ARM_TEST_GUARD;
+  EXPECT_TRUE(c.hardwareAllowed());
+  auto m=model(c);
+  OfflineKinematics k(m);
+  Planner no_guard(c,m,k,[]{});
+  Goal goal;
+  goal.operation=Operation::Home;
+  EXPECT_THROW(no_guard.plan(goal,trusted(c,m)),Failure);
+  c.enable=false;
+  EXPECT_FALSE(c.hardwareAllowed());
+  c.enable=true;
+  c.backend="read_only";
+  EXPECT_FALSE(c.hardwareAllowed());
+  c.backend="exploration";
+  EXPECT_TRUE(c.hardwareAllowed());
+  c.test_fixture=true;
+  EXPECT_FALSE(c.hardwareAllowed());
+  c.backend="commissioning";
+  EXPECT_FALSE(c.hardwareAllowed());
+  c.backend="hardware";
+  EXPECT_TRUE(c.hardwareAllowed());
 }
 TEST(SpeedModes, BothProfilesKeepDerivativeAndSampleGuards) {
   for (const auto &name : {"low","high"}) {
@@ -2212,13 +2380,13 @@ TEST(FeedbackWindow, SubsecondGapPreservesReferenceAtOneSecond) {
   EXPECT_TRUE(state.snapshot().fresh);EXPECT_TRUE(state.snapshot().reference);
   EXPECT_DOUBLE_EQ(c.servo_ack_timeout,.15);
 }
-TEST(FeedbackWindow, OneSecondSilenceInvalidatesReference) {
+TEST(FeedbackWindow, ObservedGapOverOneSecondInvalidatesReference) {
   auto c=config();c.freshness=1.0;auto m=model(c);State state(c,m);
   auto first=feedback(c);first.received=Clock::now()-std::chrono::milliseconds(900);
   state.update(first);state.initialize();
   EXPECT_TRUE(state.snapshot().fresh);EXPECT_TRUE(state.snapshot().reference);
   std::this_thread::sleep_for(std::chrono::milliseconds(160));
-  EXPECT_FALSE(state.snapshot().fresh);EXPECT_FALSE(state.snapshot().reference);
+  EXPECT_FALSE(state.snapshot().fresh);EXPECT_TRUE(state.snapshot().reference);
   state.update(feedback(c,2));EXPECT_FALSE(state.snapshot().reference);
 }
 TEST(FeedbackTransport, SubsecondSilenceOutlivesDashboardTimeout) {

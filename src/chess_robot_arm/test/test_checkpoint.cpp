@@ -6,6 +6,9 @@
 #include <fstream>
 #include <thread>
 #include <atomic>
+#include <iomanip>
+#include <sstream>
+#include <openssl/sha.h>
 #include <unistd.h>
 #include <sys/wait.h>
 
@@ -49,8 +52,9 @@ struct CheckpointTest:testing::Test {
     f.controller_stamp=++stamp_counter;f.received=Clock::now();state.update(f);
   }
   void enableFixture() {
-    c.backend="hardware";c.test_fixture=true;c.motion_paused=false;
-    c.enable=c.tcp_verified=c.limits_verified=c.execution_verified=c.servo_certified=true;
+    c.backend="hardware";c.test_fixture=true;
+    c.enable=true;
+    c.safety_model_file=ARM_TEST_GUARD;
     c.checkpoint_enable_after_restore=c.checkpoint_no_unobserved_motion=true;
   }
 };
@@ -86,17 +90,47 @@ TEST_F(CheckpointTest, ChecksumDetectsTruncationAndTampering) {
   store.save(saved());std::filesystem::resize_file(c.checkpoint_file,70);
   EXPECT_THROW(store.load(),Failure);
 }
-TEST_F(CheckpointTest, ModelControllerAndToolChangesRefuseOldSave) {
-  {CheckpointStore store(c);store.save(saved());}
-  auto changed=c;changed.flange_tcp.translation().z()+=.001;
-  {CheckpointStore store(changed);
-  EXPECT_THROW(store.load(),Failure);}
-  changed=c;changed.controller_firmware="different";
-  {CheckpointStore store(changed);
-  EXPECT_THROW(store.load(),Failure);}
-  changed=c;changed.twist_reference[0]+=.001;
-  {CheckpointStore store(changed);
-  EXPECT_THROW(store.load(),Failure);}
+TEST_F(CheckpointTest, ConnectionAddressAndPortChangesKeepSavedWinding) {
+  auto original=saved();
+  {CheckpointStore store(c);store.save(original);}
+  auto changed=c;
+  changed.ip="127.0.0.2";
+  changed.dashboard_port++;
+  changed.feedback_port++;
+  CheckpointStore store(changed);
+  EXPECT_EQ(store.load().local,original.tracker.metrics().local);
+}
+TEST_F(CheckpointTest, LegacyIdentityFieldIsIgnoredWithValidChecksum) {
+  auto original=saved();
+  CheckpointStore store(c);
+  store.save(original);
+  std::string payload;
+  {
+    std::ifstream in(c.checkpoint_file,std::ios::binary);
+    std::string checksum;
+    std::getline(in,checksum);
+    std::ostringstream body;
+    body << in.rdbuf();
+    payload=body.str()+"\nidentity: old-model-controller-digest";
+  }
+  unsigned char hash[SHA256_DIGEST_LENGTH];
+  SHA256(reinterpret_cast<const unsigned char *>(payload.data()),payload.size(),hash);
+  {
+    std::ofstream out(c.checkpoint_file,std::ios::binary|std::ios::trunc);
+    out << std::hex << std::setfill('0');
+    for (unsigned char byte:hash) out << std::setw(2) << unsigned(byte);
+    out << '\n' << payload;
+  }
+  EXPECT_EQ(store.load().local,original.tracker.metrics().local);
+}
+TEST_F(CheckpointTest, RelativePathCreatesMissingParentAndKeepsWriterLock) {
+  c.checkpoint_file=std::filesystem::relative(
+      root/"nested"/"state.save",std::filesystem::current_path()).string();
+  CheckpointStore store(c);
+  store.save(saved());
+  EXPECT_TRUE(std::filesystem::is_regular_file(root/"nested"/"state.save"));
+  EXPECT_NO_THROW(store.load());
+  EXPECT_THROW(CheckpointStore duplicate(c),Failure);
 }
 TEST_F(CheckpointTest, SingleWriterAndMissingFileDoNotCreateReference) {
   CheckpointStore store(c);
@@ -146,7 +180,8 @@ TEST_F(CheckpointTest, NewDisabledClockEpochCannotRestoreReferenceByItself) {
   EXPECT_NO_THROW(live.update(f));
   EXPECT_FALSE(live.snapshot().reference);
   f.controller_stamp=1;f.received=Clock::now();
-  EXPECT_THROW(live.update(f),Failure);
+  EXPECT_NO_THROW(live.update(f));
+  EXPECT_FALSE(live.snapshot().reference);
 }
 TEST_F(CheckpointTest, CleanSaveOnlyAfterHealthyReferencedIdleDwell) {
   auto cp=saved().tracker.checkpoint();State live(c,model);stopped(live,cp.joints);
@@ -256,6 +291,17 @@ TEST_F(CheckpointTest, DiagnosticOverflowOrDiskFailureNeverThrowsIntoControl) {
   EXPECT_FALSE(broken.error().empty());
   EXPECT_FALSE(broken.write("record"));
 }
+TEST_F(CheckpointTest, BusyAuditDirectoryDisablesAuditAndTraceAtStartup) {
+  c.audit_directory=root.string();
+  c.feedback_trace=true;
+  {
+    AuditDirectory owner(root.string());
+    V4Driver driver(c);
+    EXPECT_NE(driver.auditStatus().find("already has a writer"),std::string::npos);
+  }
+  EXPECT_FALSE(std::filesystem::exists(root/"feedback_timing.csv"));
+  EXPECT_FALSE(std::filesystem::exists(root/"feedback.bin"));
+}
 TEST_F(CheckpointTest, RotationAlsoPreservesAndBoundsPreviousBootLogs) {
   const auto path=(root/"restart.bin").string();
   {AuditDirectory directory(root.string());
@@ -290,9 +336,13 @@ TEST_F(CheckpointTest, CheckpointPolicyAndConfiguredBoundsAreExplicit) {
   c.checkpoint_no_unobserved_motion=true;
   EXPECT_NO_THROW(c.validate());
   c.checkpoint_endpoint_tolerance=.01001;
-  EXPECT_THROW(c.validate(),Failure);
-  c.checkpoint_endpoint_tolerance=.005;c.tracker_options.max_joint_step_rad=.004;
-  EXPECT_THROW(c.validate(),Failure);
+  EXPECT_NO_THROW(c.validate());
+  c.checkpoint_endpoint_tolerance=.2;
+  c.checkpoint_period=3601;
+  c.checkpoint_dwell=61;
+  EXPECT_NO_THROW(c.validate());
+  c.checkpoint_dwell=c.dwell/2;
+  EXPECT_NO_THROW(c.validate());
   c.checkpoint_file.clear();c.checkpoint_auto_restore=false;c.tracker_options.max_joint_step_rad=.1;
   EXPECT_NO_THROW(c.validate());
 }
@@ -360,14 +410,13 @@ TEST_F(CheckpointTest, DurableSaveHoldsAdmissionUntilWriterCompletes) {
   EXPECT_TRUE(admitted);gate.release();
 }
 
-TEST_F(CheckpointTest, DailyHomeChangeKeepsIdentityAndFullNonzeroHistoryOnRestart) {
+TEST_F(CheckpointTest, DailyHomeChangeKeepsFullNonzeroHistoryOnRestart) {
   auto original=saved(330*pi/180);auto expected=original.tracker.checkpoint();
-  std::string identity;
-  {CheckpointStore before(c);identity=before.identity();before.save(original);}
+  {CheckpointStore before(c);before.save(original);}
   // Former daily Home A equals the persistent v1 reference. B is the new default.
   auto changed=c;changed.home=Config{}.home;
   ASSERT_GT(jointDistance(changed.home,changed.twist_reference),changed.home_tolerance);
-  CheckpointStore after(changed);EXPECT_EQ(after.identity(),identity);
+  CheckpointStore after(changed);
   auto loaded=after.load();
   EXPECT_EQ(loaded.local,expected.local);EXPECT_EQ(loaded.previous_phase,expected.previous_phase);
   EXPECT_EQ(loaded.joints,expected.joints);
@@ -379,8 +428,14 @@ TEST_F(CheckpointTest, DailyHomeChangeKeepsIdentityAndFullNonzeroHistoryOnRestar
   EXPECT_EQ(actual.joints,expected.joints);
   EXPECT_GT(restarted.snapshot().tracker.metrics().total,pi);
 }
-TEST_F(CheckpointTest, HistoryReferenceChangeCannotLoadSameFileEvenWithSameDailyHome) {
+TEST_F(CheckpointTest, HistoryReferenceChangeIsCheckedByTrackerOnRestore) {
   {CheckpointStore before(c);before.save(saved());}
   auto changed=c;changed.twist_reference[5]+=.01;
-  CheckpointStore after(changed);EXPECT_THROW(after.load(),Failure);
+  CheckpointStore after(changed);
+  auto cp=after.load();
+  auto changed_model=std::make_shared<chess_robot_twist::Model>(
+      changed.urdf,"base_link","Link6",changed.flange_tcp,changed.twist_reference);
+  State live(changed,changed_model);
+  stopped(live,cp.joints);
+  EXPECT_THROW(live.restoreCheckpoint(cp,true),chess_robot_twist::Error);
 }

@@ -43,7 +43,6 @@ int main(int argc,char **argv) {
     auto p=YAML::LoadFile(plan["parameters"].as<std::string>())["chess_robot_arm"]["ros__parameters"];
     auto h=YAML::LoadFile(plan["home_parameters"].as<std::string>())["chess_robot_arm"]["ros__parameters"];
     Config c;c.urdf=p["urdf_file"].as<std::string>();c.ip=p["controller"]["ip"].as<std::string>();
-    c.controller_family=p["controller"]["protocol_family"].as<std::string>();c.controller_firmware=p["controller"]["firmware_version"].as<std::string>();
     auto home=h["home"]["joint_positions_rad"].as<std::vector<double>>();check(home.size()==6,"Home dimension");std::copy(home.begin(),home.end(),c.home.begin());
     check(bool(plan["reference_parameters"]), "explicit reference_parameters required; daily home_parameters cannot define history");
     auto reference=YAML::LoadFile(plan["reference_parameters"].as<std::string>())["chess_robot_arm"]["ros__parameters"]["reference"]["joint_positions_rad"].as<std::vector<double>>();
@@ -90,6 +89,7 @@ int main(int argc,char **argv) {
         }
       }
       if(restarted)check(row.mode==4 && speed(row)<=c.stationary_speed && jointDistance(row.q,fault_anchor)<=.005,"raw post-restart suffix is not disabled/matching");
+      if (sequence.regresses(frame)) throw std::runtime_error("non-increasing controller timestamp");
       if(!sequence.accept(frame)){check(row.mode!=9,"fault sample must advance controller stamp");previous_host=host;continue;}
       if(last_accepted_host && double(host-last_accepted_host)*1e-9>c.freshness)idle_since=0;
       last_accepted_host=host;
@@ -136,7 +136,7 @@ int main(int argc,char **argv) {
       <<"; restart_offset="<<restart_offset<<"; fault_frames="<<fault_count<<"; fault_max_delta_rad="<<fault_max
       <<"; live_join_max_delta_rad="<<jointDistance(restored.joints,previous.q)
       <<"; saved_net="<<stopped_save->tracker.metrics().net<<"; saved_total="<<stopped_save->tracker.metrics().total
-      <<"; model_identity="<<store.identity()<<std::endl;
+      <<std::endl;
     return 0;
   } catch(const std::exception &e){std::cerr<<e.what()<<std::endl;return 1;}
 }

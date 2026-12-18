@@ -8,7 +8,7 @@
 
 | 默认节点名 | 包 / 职责 | 开发入口 |
 | --- | --- | --- |
-| `/chess_robot_arm` | chess_robot_arm；Nova5 通信、运动执行、几何和绕转状态 | `ros2 launch chess_robot_arm arm.launch.py`；默认配置为只读、暂停，现场覆盖见机械臂操作 |
+| `/chess_robot_arm` | chess_robot_arm；Nova5 通信、运动执行、几何和绕转状态 | `ros2 launch chess_robot_arm arm.launch.py`；默认配置为只读、执行关闭，现场覆盖见机械臂操作 |
 | `/gripper_node` | chess_robot_gripper；AG95 通信、开度与夹持动作 | `ros2 launch chess_robot_gripper gripper.launch.py`，核对配置选择 |
 | `/vision_node` | chess_robot_vision；D405 基础 RGB-D、校正和帧信息 | `ros2 launch chess_robot_vision vision.launch.py` |
 | `/preview_node` | chess_robot_preview；按需图像编码和 HTTP 预览 | `ros2 launch chess_robot_preview preview.launch.py`；组合 camera_preview.launch.py 还启动相机 |
@@ -28,7 +28,7 @@
 
 | 完整名称 | 类别 / 类型 | 提供方 → 主要使用方 | 含义和完成条件 |
 | --- | --- | --- | --- |
-| `/arm/state` | Topic / msg/ArmState | arm → scene、任务、panel、handeye | 实测状态、TCP、历史资格和故障；按配置频率发布 |
+| `/arm/state` | Topic / msg/ArmState | arm → scene、任务、panel、handeye | 实测状态、TCP、历史资格和故障；按配置频率发布，hardware_certified 表示执行后端、开关和几何模型路径满足许可条件 |
 | `/arm/joint_states` | Topic / sensor_msgs/msg/JointState | arm → scene、任务、panel、handeye、叠加 | 实测关节，位置 rad、速度 rad/s；按 name 对齐，不能猜数组顺序 |
 | `/arm/move` | Action / action/MoveArm | arm → 扫描、抓放、handeye | 支持规划/执行；按结果和实测终点判断完成；取消回执不是物理停稳 |
 | `/arm/move_guarded` | Action / action/MoveArmGuarded | arm → 启用守卫执行选项的抓放任务 | 与既有运动共用任务许可、碰撞及绕转检查。发点前用机械臂模型检查即将执行的轨迹高度或走廊，拒绝时返回空轨迹和未执行状态。实时持物与高度由任务端继续监控。 |
@@ -39,6 +39,8 @@
 | `/arm/restore_checkpoint` | Service / srv/RestoreCheckpoint | arm → 设备准备流程 | 恢复可信停稳存档；实际使能行为取决于现有配置 |
 | `/gripper/state` | Topic / msg/GripperState | gripper → panel、抓放 | 实际开度、运动/夹持及故障；开度原始单位见源定义 |
 | `/gripper/command` | Action / action/MoveGripper | gripper → panel、抓放 | 初始化、开合等操作；成功和取消以节点反馈及结果为准 |
+
+反馈时效由 feedback.freshness_s 判定，扭转历史连续性由 reference.max_feedback_gap_s 与 Tracker 步长判定。执行中非 5/7 模式触发 Stop 收尾；Stop 闭锁或命令会话故障在空闲、新鲜低速 mode 4/5 实测持续 tolerances.dwell_s 后自动解除，不重发旧动作。
 
 arm 的 `test_fixture=true` 会把上述 `/arm/` 前缀改为 `/simulation/arm/`。运动长度 m、角度 rad，TCP 位于 base_link，四元数按 XYZW。
 机械臂和夹爪状态使用可靠 Topic；具体队列、周期和配置入口见 node.cpp 与包内 config。实体驱动的通信、拒绝和恢复条件见对应驱动和配置说明。

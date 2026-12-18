@@ -28,7 +28,7 @@ class RotatingAudit {
   std::string error_;
   void run();
 public:
-  RotatingAudit(std::string path,size_t maximum,size_t keep,std::string header="");
+  RotatingAudit(std::string path,int64_t maximum,int64_t keep,std::string header="");
   ~RotatingAudit();
   bool write(std::string record) noexcept;
   uint64_t dropped() const {return dropped_;}

@@ -4,8 +4,7 @@
 启动时显式 `approach_clearance_m=0`、`testing.home_roundtrip_precheck=true`，因此给定坐标就是
 实际 TCP 终点。没有抓取、夹爪、下潜、撤离或额外朝向动作。消息、话题和 action/service 格式不变。
 
-正式 Home 从项目原 `src/chess_robot_arm/config/home.yaml` 读取并核对另一份
-`config/arm/home.yaml` 哈希，不重新定义 Home。朝向固定为正式 Home 的标称 TCP 朝向。
+正式 Home 源为 `config/arm/home.yaml`。现有往返工具仍读取包内旧镜像，适配根配置后才能使用当前工程。朝向固定为正式 Home 的标称 TCP 朝向。
 节点对每个 IK 候选用同一个复制的扭转历史检查去程和预计目标→正式 Home 返程；只有两段通过
 才允许去程。真实返程仍是独立 HOME action，按最新反馈重新检查、执行和确认。
 
@@ -115,7 +114,7 @@ hardware_limits_verified=false；不可伪造控制器限值文件，也不将�
 每段必须同时满足 business-node COMPLETED、executed、final_tcp_valid、接收时间新鲜、
 mode=5、停稳速度、固定朝向/目标误差和持续参考；另核对同步 joint/state/TCP 的同一时间戳。
 去程和 Home 返程分别记录；任一失败不算目标成功。执行故障后只观察新鲜停稳 dwell，不强发 Home。
-Stop 未确认则明确报告，保留节点 FAULT；默认不Enable，任何分支均不ClearError。
+节点在总停止预算内无法确认停稳时报告 STOP_FAILED 和 FAULT，后续空闲且连续实测停稳后自动解除；工具仍结束本批。默认不Enable，任何分支均不ClearError。
 若 action goal handle 响应丢失，接受与否存在歧义，立即请求所拥有业务节点的受控 SIGINT
 关闭/Stop 路径，不重发目标、不等待轨迹自然走完；客户端没有新鲜停稳 dwell 时明确记作
 stop unconfirmed，不能因为节点退出就声称机械臂停稳。
@@ -161,7 +160,7 @@ the full raw history; it does not alter any recorded bytes/stamps or zero the re
 Keep a separate latest interval attestation rather than reusing the old power statement for new gaps.
 
 `diagnostics.feedback_trace` defaults false. When enabled, 262144 timing rows are preallocated and
-flushed after the feedback thread joins into audit/feedback_timing.csv and feedback_timing_meta.txt;
+flushed after the feedback thread joins into audit/feedback_timing.csv and feedback_timing_meta.txt when the audit directory is available;
 this is diagnostic only, with explicit drop counts and no per-frame console printing.
 Use `tools/analysis/feedback_gap_diagnostic.py` offline with the same-connection capture for layered analysis.
 This run had no gaps above 100 or 200 ms; the old 146 ms root cause remains undetermined.

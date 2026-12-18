@@ -48,8 +48,7 @@ public:
     // Discard them without refreshing freshness or advancing cable history.
     if (have_last_ && stamp == last_)
       return false;
-    if (have_last_ && stamp < last_)
-      throw std::runtime_error("non-increasing controller timestamp");
+    // 回退表示新的控制器时钟 epoch，该帧作为新序列起点。
     last_ = stamp;
     have_last_ = true;
     return true;

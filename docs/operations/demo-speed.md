@@ -32,7 +32,7 @@ bash src/chess_robot_tasks/scripts/run_dev_site.sh row --workspace-ready --force
 
 启动时会打印 `runs/dev-site-*` 目录。各节点的标准输出和错误写入其中的 `arm.log`、`gripper.log`、`vision.log`、`perception.log`、`renderer.log`、`panel.log` 和 `preview.log`。
 
-机械臂驱动选用与现场存档对应的已发布 URDF。入口检查 `config/pick/dev_site.yaml` 指定的摘要，并核对开发模型除夹爪网格路径外的全文件内容，以及全部引用网格。任务和场景使用开发模型，开发版使用现场标定的 `config/arm/twist_reference.dev.yaml` 核对腕部零扭姿态，运行时读回六轴参考参数。控制器按该基准身份验证和维护唯一的 `.runtime/arm-checkpoint.save`。识别使用同一配置选择的 FP32 分割和候选引擎。现场冻结服务继续保留原入口。
+机械臂驱动选用与现场存档对应的已发布 URDF。入口检查 `config/pick/dev_site.yaml` 指定的摘要，并核对开发模型除夹爪网格路径外的全文件内容，以及全部引用网格。任务和场景使用开发模型，开发版使用现场标定的 `config/arm/twist_reference.dev.yaml` 核对腕部零扭姿态，运行时读回六轴参考参数。机械臂驱动按当前模型、历史基准相位和实测端点验证并维护唯一的 `.runtime/arm-checkpoint.save`。识别使用同一配置选择的 FP32 分割和候选引擎。现场冻结服务继续保留原入口。
 
 排棋在独立的 `chess-robot-dev-row.service` 内执行。命令显示本轮 `runs/dev-row-*/operator.log`，退出码在同目录的 `exit-code`；准备结果在 `runs/demo_startup_*/startup-result.json`，抓放结果在打印的本轮目录下 `row/run-result.json`。SSH 断开或关闭日志窗口时服务仍可运行，先核对该 unit 和批次日志再作后续操作。现场紧急情况使用实体急停。
 

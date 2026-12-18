@@ -70,6 +70,7 @@ int main(int argc,char **argv) {
         if (path==c.power_cycle_fault_restart_file && offset==c.power_cycle_fault_restart_offset_bytes)
           sequence=FeedbackSequence{};
         offset+=sizeof(host)+bytes.size();
+        if (sequence.regresses(bytes)) throw std::runtime_error("non-increasing controller timestamp");
         if (!sequence.accept(bytes))continue;
         const auto recorded=decodeFeedbackFrame(bytes,Clock::time_point{},0);
         if (first) {direct.initializeAtHome(recorded.q,c.home_tolerance);first=false;}

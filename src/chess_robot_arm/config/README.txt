@@ -6,22 +6,20 @@
 启动和覆盖命令见 ../README.md。现场覆盖使用根目录 config/ 及现有部署入口。
 
 参数文件
-- arm.yaml：基础参数，默认只读、暂停、执行关闭。参数用途和单位直接写在文件旁。
+- arm.yaml：基础参数，默认只读、执行关闭。参数用途和单位直接写在文件旁。
 - commissioning.yaml：真实设备小范围调试覆盖；限制相对日常 Home 的关节和工具移动范围。
 - exploration.yaml：真实设备分档调试覆盖；每档有速度、运动范围和扭转上限。
   后两份不是独立完整配置，应在 arm.yaml、Home、历史参考之后加载。
 
 Home 与历史参考
-- home.yaml：根 config/arm/home.yaml 的逐字镜像，不能只改其中一份。
+- 根 config/arm/home.yaml：日常返回目标，构建时直接安装到本包 config/home.yaml。
   home.joint_names：joint1～joint6，顺序固定。
   home.joint_positions_rad：日常返回目标，六个关节角，单位 rad。
-  home.taught：已有采集目标的标记；false 时节点拒绝启动。
-  修改入口是 tools/arm/arm_capture_home.sh；采集与应用见 docs/operations/arm-quickstart.md。
+  采集与应用见 docs/operations/arm-quickstart.md；正式源由根配置维护。
 - 根 config/arm/twist_reference.yaml：线缆历史参考，构建时安装到本包 config/。
   reference.joint_positions_rad：历史几何基准，按 joint1～joint6，单位 rad。
   改日常 Home 不应改变此基准，也不会把已积累的线缆扭转清零。
-- 根 Home 的文件哈希被扫描配置引用，包内镜像又要求逐字相同，因此字段说明放在此处。
-  不为补注释重写这两份文件，也不以更新扫描配置中的哈希掩盖输入变化。
+- 旧维护工具仍读取包内 Home 镜像及 taught 字段，须适配根配置后再使用其应用、验证与启动入口。
 
 几何数据文件
 - nova5_ag95_geometry.yaml：默认几何检查数据，包含机械臂和末端附件的 8 组凸包。

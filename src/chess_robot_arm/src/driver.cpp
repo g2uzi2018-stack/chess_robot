@@ -130,18 +130,22 @@ V4Driver::V4Driver(const Config &c, TransportFactory factory, std::function<int6
     : config_(c), transport_(std::move(factory)), ros_clock_(std::move(ros_clock)) {
   if (!transport_)
     transport_ = [c]() { return std::make_unique<TcpTransport>(c); };
-  if (c.feedback_trace) feedback_timings_.reserve(262144);
   if (!c.audit_directory.empty()) {
     try {
-    audit_directory_=std::make_unique<AuditDirectory>(c.audit_directory);
-    command_audit_=std::make_unique<RotatingAudit>(c.audit_directory+"/commands.csv",c.audit_max_bytes,c.audit_keep_files,"host_utc_ns,latency_s,command,reply_or_error\n");
-    feedback_audit_=std::make_unique<RotatingAudit>(c.audit_directory+"/feedback.bin",c.audit_max_bytes,c.audit_keep_files);
-    send_audit_=std::make_unique<RotatingAudit>(c.audit_directory+"/servo_send.csv",c.audit_max_bytes,c.audit_keep_files,"host_utc_ns,send_duration_s,pending_count\n");
-    } catch(const Failure &e) {
-      if(e.code==BUSY)throw;
+      audit_directory_=std::make_unique<AuditDirectory>(c.audit_directory);
+      command_audit_=std::make_unique<RotatingAudit>(c.audit_directory+"/commands.csv",c.audit_max_bytes,c.audit_keep_files,"host_utc_ns,latency_s,command,reply_or_error\n");
+      feedback_audit_=std::make_unique<RotatingAudit>(c.audit_directory+"/feedback.bin",c.audit_max_bytes,c.audit_keep_files);
+      send_audit_=std::make_unique<RotatingAudit>(c.audit_directory+"/servo_send.csv",c.audit_max_bytes,c.audit_keep_files,"host_utc_ns,send_duration_s,pending_count\n");
+    } catch(const std::exception &e) {
       audit_init_error_=e.what();
-    } catch(const std::exception &e) {audit_init_error_=e.what();}
+      send_audit_.reset();
+      feedback_audit_.reset();
+      command_audit_.reset();
+      audit_directory_.reset();
+    }
   }
+  config_.feedback_trace = c.feedback_trace && bool(audit_directory_);
+  if (config_.feedback_trace) feedback_timings_.reserve(262144);
 }
 V4Driver::~V4Driver() {
   try { closeStream(true); } catch (...) {}
@@ -194,7 +198,8 @@ void V4Driver::audit(const std::string &command, const std::string &value,
       << ",\"" << escape(command) << "\",\"" << escape(value) << "\"\n";
   command_audit_->write(row.str());
 }
-std::string V4Driver::call(const std::string &command,const std::function<void()> &before_send) {
+std::string V4Driver::call(const std::string &command, bool read_only,
+                           const std::function<void()> &before_send) {
   // Reuse a single ordered stream: per-command connection setup caused
   // intermittent query timeouts in the real burst test. The real controller
   // rejects a second command connection from this host, so Stop must use the
@@ -254,25 +259,39 @@ std::string V4Driver::call(const std::string &command,const std::function<void()
     // Keep its exclusive session available for the next IK seed or Stop.
     throw;
   } catch (...) {
-    // Keep the exclusive session for one Stop attempt; reconnecting immediately
-    // can be refused as occupied, and may replay ambiguous work.
-    session_fault_ = true;
+    // 只读失败丢弃连接；动作结果不明时保留原会话给 Stop。
+    if (read_only)
+      command_transport_.reset();
+    else
+      session_fault_ = true;
     throw;
   }
 }
 Transform V4Driver::fk(const Joints &q) {
   OfficialCommand sdk;
-  return sdkPose(six(call(sdk.PositiveKin(sdkJoints(q), 0, 0))));
+  const auto payload = call(sdk.PositiveKin(sdkJoints(q), 0, 0), true);
+  try {
+    return sdkPose(six(payload));
+  } catch (...) {
+    resetSession();
+    throw;
+  }
 }
 Joints V4Driver::ik(const Transform &flange, const Joints &seed) {
   const auto a = toSdkPose(flange);
   OfficialCommand sdk;
   Dobot::CDescartesPoint pose{a[0],a[1],a[2],a[3],a[4],a[5]};
-  auto values = six(call(sdk.InverseKin(pose, "useJointNear=1",
-      "jointNear={" + list(seed,180/pi) + "}", "user=0", "tool=0")));
-  for (auto &v : values)
-    v *= pi / 180;
-  return values;
+  const auto payload = call(sdk.InverseKin(pose, "useJointNear=1",
+      "jointNear={" + list(seed,180/pi) + "}", "user=0", "tool=0"), true);
+  try {
+    auto values = six(payload);
+    for (auto &v : values)
+      v *= pi / 180;
+    return values;
+  } catch (...) {
+    resetSession();
+    throw;
+  }
 }
 Feedback V4Driver::readFeedback() {
   FeedbackTiming timing;
@@ -315,12 +334,6 @@ Feedback V4Driver::readFeedback() {
       }
       if (config_.feedback_trace) timing.audit_end=steady_ns();
       auto result=decodeFeedbackFrame(b,received,ros_received);
-      // Admit a new disabled telemetry epoch only. This does NOT restore trust:
-      // State and the durable checkpoint still gate every enable/motion.
-      if(!config_.checkpoint_file.empty() && config_.checkpoint_no_unobserved_motion &&
-          result.mode==4 && sequence_.regresses(b) &&
-          std::all_of(result.speed.begin(),result.speed.end(),[&](double x){return std::abs(x)<=config_.stationary_speed;}))
-        sequence_=FeedbackSequence{};
       const bool accepted=sequence_.accept(b);
       if (config_.feedback_trace) {
         timing.status=accepted ? 1 : 0;timing.decode_end=steady_ns();saveFeedbackTiming(timing);
@@ -372,7 +385,13 @@ void V4Driver::servo(const Joints &q, double period) {
     }
   }
   auto payload = call(command);
-  validateServoReply(payload, false);
+  try {
+    validateServoReply(payload, false);
+  } catch (...) {
+    std::lock_guard<std::mutex> lock(command_mutex_);
+    session_fault_ = true;
+    throw;
+  }
 }
 void V4Driver::validateServoReply(const std::string &payload, bool ordered) {
   // Queue ID is an acknowledgement, never an arrival assertion.
@@ -494,11 +513,24 @@ void V4Driver::enableAfterHistoryRestore(bool checkpoint_attested,const std::fun
     session_fault_ = false;
   }
   OfficialCommand sdk;
-  const auto errors=call(sdk.GetErrorID());
+  const auto errors=call(sdk.GetErrorID(), true);
   if (errors.empty() || errors.find_first_not_of("[], \t\r\n")!=std::string::npos)
     throw Failure(FEEDBACK_FAULT,"recovery enable refused with active/unknown alarms: "+errors);
-  if (!call(sdk.EnableRobot(),before_enable).empty())
+  if (!call(sdk.EnableRobot(), false, before_enable).empty()) {
+    std::lock_guard<std::mutex> lock(command_mutex_);
+    session_fault_ = true;
     throw Failure(EXECUTION_FAILED,"unexpected recovery EnableRobot payload");
+  }
+}
+bool V4Driver::sessionFaulted() const {
+  std::lock_guard<std::mutex> lock(command_mutex_);
+  return session_fault_;
+}
+void V4Driver::resetSession() {
+  std::lock_guard<std::mutex> lock(command_mutex_);
+  if (streaming_) return;
+  command_transport_.reset();
+  session_fault_ = false;
 }
 void V4Driver::stop() {
   if (!config_.hardwareAllowed())
@@ -509,26 +541,34 @@ void V4Driver::stop() {
   // A broken FIFO is never replaced by a competing connection. Send Stop once
   // on its original session, then look only for its exact echo within one budget.
   // Older complete replies are audit evidence, not acknowledgements of Stop.
-  if (session_fault_ && command_transport_ && command_transport_->streaming()) {
+  {
     std::lock_guard<std::mutex> lock(command_mutex_);
-    const auto started=Clock::now();
-    const auto deadline=started+std::chrono::milliseconds(config_.stop_ack_timeout_ms);
-    command_transport_->send(sdk.Stop());
-    for (size_t i=0;i<config_.servo_max_pending+1;++i) {
-      auto remaining=std::chrono::ceil<std::chrono::milliseconds>(deadline-Clock::now()).count();
-      if (remaining<=0) throw Failure(STOP_FAILED,"Stop acknowledgement deadline");
-      auto raw=command_transport_->receive(int(remaining));
-      audit("Stop()",raw,started);
-      DashboardReply reply{};
-      try { reply=parse_dashboard_reply(raw,"Stop()"); }
-      catch (const std::exception &) { continue; }
-      if (reply.error || !reply.payload.empty())
-        throw Failure(STOP_FAILED,"Stop rejected on original session: "+raw);
-      return; // Executor still requires fresh measured idle/stationary dwell.
+    if (session_fault_ && command_transport_ && command_transport_->streaming()) {
+      const auto started=Clock::now();
+      const auto deadline=started+std::chrono::milliseconds(config_.stop_ack_timeout_ms);
+      command_transport_->send(sdk.Stop());
+      for (size_t i=0;i<config_.servo_max_pending+1;++i) {
+        auto remaining=std::chrono::ceil<std::chrono::milliseconds>(deadline-Clock::now()).count();
+        if (remaining<=0) throw Failure(STOP_FAILED,"Stop acknowledgement deadline");
+        auto raw=command_transport_->receive(int(remaining));
+        audit("Stop()",raw,started);
+        DashboardReply reply{};
+        try { reply=parse_dashboard_reply(raw,"Stop()"); }
+        catch (const std::exception &) { continue; }
+        if (reply.error || !reply.payload.empty())
+          throw Failure(STOP_FAILED,"Stop rejected on original session: "+raw);
+        command_transport_.reset();
+        session_fault_ = false;
+        return; // Executor still requires fresh measured idle/stationary dwell.
+      }
+      throw Failure(STOP_FAILED,"Stop echo missing after bounded residual replies");
     }
-    throw Failure(STOP_FAILED,"Stop echo missing after bounded residual replies");
   }
-  if (!call(sdk.Stop()).empty())
+  if (!call(sdk.Stop()).empty()) {
+    std::lock_guard<std::mutex> lock(command_mutex_);
+    session_fault_ = true;
     throw Failure(STOP_FAILED, "unexpected Stop payload");
+  }
+  resetSession();
 }
 } // namespace chess_robot_arm

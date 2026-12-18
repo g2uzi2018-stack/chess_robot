@@ -32,6 +32,7 @@ int main(int argc,char **argv) {
         peak=std::max(peak,std::abs(f.speed[j]));
       }
       ++frames;
+      if (sequence.regresses(bytes)) throw std::runtime_error("non-increasing controller timestamp");
       if(!sequence.accept(bytes)) {++duplicates;continue;}
       ++unique;
       if(have)max_step=std::max(max_step,jointDistance(previous,f.q));

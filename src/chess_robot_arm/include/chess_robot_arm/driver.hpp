@@ -28,7 +28,7 @@ class V4Driver final : public Driver {
   Config config_;
   TransportFactory transport_;
   std::unique_ptr<CommandTransport> command_transport_;
-  std::mutex command_mutex_;
+  mutable std::mutex command_mutex_;
   struct Pending { std::string command; Clock::time_point sent; };
   std::mutex stream_mutex_;
   std::condition_variable stream_cv_;
@@ -59,7 +59,8 @@ class V4Driver final : public Driver {
   void saveFeedbackTiming(const FeedbackTiming &);
   void flushFeedbackTimings();
   bool session_fault_ = false;
-  std::string call(const std::string &,const std::function<void()> &before_send = {});
+  std::string call(const std::string &, bool read_only = false,
+                   const std::function<void()> &before_send = {});
 
 public:
   explicit V4Driver(const Config &, TransportFactory factory = {},
@@ -72,6 +73,8 @@ public:
   void noteFeedbackBackoff(Clock::time_point, Clock::time_point);
   void servo(const Joints &, double) override;
   void stop() override;
+  void resetSession();
+  bool sessionFaulted() const;
   // Guard is mandatory, runs under command ownership immediately before send.
   void enableAfterHistoryRestore(bool checkpoint_attested=false,
                                 const std::function<void()> &before_enable = {});

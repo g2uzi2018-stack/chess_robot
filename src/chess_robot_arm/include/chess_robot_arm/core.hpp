@@ -53,9 +53,6 @@ struct Config {
   Joints twist_reference{{1.3873624514421463, 0.29600795831732624, 1.4554299194273725,
                -0.18064158423931584, -1.5707963267948966,
                -0.06370430298043014}};
-  // Pinned official Nova5 ROS2 limits; device configuration must be verified before motion.
-  std::string controller_firmware, controller_family = "unverified";
-  bool motion_paused = true;
   std::string default_profile = "low";
   Joints velocity{{2.36, 2.36, 2.36, 2.36, 2.36, 2.36}};
   Joints acceleration{{4.72, 4.72, 4.72, 4.72, 4.72, 4.72}};
@@ -74,6 +71,7 @@ struct Config {
   bool feedback_trace = false; // Bounded in-memory timings; flush only after feedback thread stops.
   bool home_roundtrip_precheck = false; // Opt-in direct-TCP outward + predicted Home return validation.
   double stamp_age = 1.0, stamp_future = 0.05, freshness = 0.25;
+  double max_feedback_gap_s = 1.0;
   double home_tolerance = 0.03, stationary_speed = 0.01, dwell = 0.3;
   double position_tolerance = 0.003, rotation_tolerance = 0.03,
          joint_tolerance = 0.015;
@@ -85,8 +83,6 @@ struct Config {
   double servo_command_time = 0; // 0 uses sample period; explicit horizon is independent of send cadence.
   size_t servo_max_pending = 6;
   size_t max_samples = 20000;
-  double cost_duration = 1.0, cost_net = 1.0, cost_total = 1.0,
-         cost_energy = 0.01;
   double neutral_band = 5 * pi / 180, twist_hysteresis = 2 * pi / 180,
          duration_hysteresis = 1.0;
   chess_robot_twist::Limits twist_limits;
@@ -97,13 +93,11 @@ struct Config {
   // Fixture feedback is explicitly labelled and published under
   // /simulation/arm.
   bool test_fixture = false;
-  bool enable = false, tcp_verified = false, limits_verified = false,
-       execution_verified = false, servo_certified = false;
-  // Bounded commissioning uses the real planner/executor, without asserting
-  // production TCP/ServoJ certification. It never reports certified=true.
+  bool enable = false;
+  // 所有执行后端共用几何模型。
   std::string safety_model_file;
   std::string audit_directory;
-  size_t audit_max_bytes = 64 * 1024 * 1024, audit_keep_files = 16;
+  int64_t audit_max_bytes = 64 * 1024 * 1024, audit_keep_files = 16;
   std::string checkpoint_file;
   double checkpoint_period = 10.0, checkpoint_dwell = 1.0,
          checkpoint_endpoint_tolerance = .005;
@@ -144,6 +138,12 @@ struct Snapshot {
   uint64_t reference_generation = 0;
   chess_robot_twist::Tracker tracker;
   std::string diagnostic;
+  std::optional<Clock::time_point> stationary_since;
+  bool stopped(double dwell_s) const {
+    return fresh && stationary_since &&
+        (feedback.mode == 4 || feedback.mode == 5) &&
+        feedback.received - *stationary_since >= std::chrono::duration<double>(dwell_s);
+  }
   Snapshot(chess_robot_twist::Tracker t) : tracker(std::move(t)) {}
 };
 class State {
@@ -156,12 +156,14 @@ class State {
   Feedback last_;
   bool have_ = false;
   std::optional<Clock::time_point> stationary_since_;
-  std::string diagnostic_;
+  std::string diagnostic_, feedback_diagnostic_;
 
 public:
   State(const Config &, std::shared_ptr<const chess_robot_twist::Model>);
   void update(const Feedback &);
   void invalidate(const std::string &);
+  void feedbackDiagnostic(const std::string &);
+  void resetStationary();
   Snapshot snapshot();
   void
   initialize(); // Caller holds task admission lock; no active task permitted.
@@ -238,6 +240,7 @@ public:
   bool reserve(const std::string &);
   void release();
   void latchFault(const std::string &);
+  void clearFault();
   bool cancel(const std::string &);
   // Linearizes cancellation against the one terminal transition.
   bool commitTerminal();
@@ -248,7 +251,7 @@ public:
   bool confirm(const std::string &, bool, const std::string &);
   std::optional<bool> confirmation() const;
   struct View {
-    bool busy;
+    bool busy, fault_latched;
     std::string job, phase, detail;
   };
   View view() const;
@@ -265,17 +268,15 @@ class Executor {
   TaskGate &gate_;
   std::shared_ptr<const chess_robot_twist::Model> model_;
   bool owned_ = false, attempted_ = false;
-  std::function<void(const Joints &)> safety_check_;
   void checkpoint();
   void waitUntil(Clock::time_point);
   void arrival(const Joints &, double timeout);
 
 public:
   Executor(const Config &, Driver &, State &, TaskGate &,
-           std::shared_ptr<const chess_robot_twist::Model>,
-           std::function<void(const Joints &)> safety_check = {});
+           std::shared_ptr<const chess_robot_twist::Model>);
   void run(const Plan &);
-  void stopOwned();
+  std::string stopOwned();
   bool owned() const { return owned_; }
   bool attempted() const { return attempted_; }
 };

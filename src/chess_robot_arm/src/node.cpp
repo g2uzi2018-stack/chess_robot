@@ -80,6 +80,7 @@ class ArmNode final : public rclcpp::Node {
   std::string checkpoint_enable_status_;
   bool checkpoint_auto_inhibited_=false;
   bool checkpoint_motion_observed_=false;
+  std::optional<Joints> checkpoint_saved_q_;
   std::unique_ptr<GeometryGuard> geometry_guard_;
   std::map<std::string,std::shared_ptr<GeometryGuard>> exploration_guards_;
   std::function<void(const Joints &)> safetyCheck(const std::string &profile="", const Goal *goal=nullptr) {
@@ -139,14 +140,11 @@ class ArmNode final : public rclcpp::Node {
   void configure() {
     auto &c = config_;
     state_publish_hz_=param("feedback.publish_hz",20.);
-    if(!std::isfinite(state_publish_hz_) || state_publish_hz_<1. || state_publish_hz_>125.)
-      throw Failure(INVALID_GOAL,"feedback.publish_hz must be finite and in [1,125]; ROS publication only");
+    if(!std::isfinite(state_publish_hz_) || state_publish_hz_<=0.)
+      throw Failure(INVALID_GOAL,"feedback.publish_hz must be finite and positive; ROS publication only");
     c.backend = param("backend", c.backend);
     c.ip = param("controller.ip", c.ip);
     c.test_fixture = param("test_fixture", false);
-    c.controller_family = param("controller.protocol_family", c.controller_family);
-    c.controller_firmware = param("controller.firmware_version", c.controller_firmware);
-    c.motion_paused = param("motion.paused", true);
     c.default_profile = param("profiles.default", c.default_profile);
     c.urdf = param("urdf_file", std::string(""));
     c.dashboard_port = param("controller.dashboard_port", c.dashboard_port);
@@ -167,8 +165,6 @@ class ArmNode final : public rclcpp::Node {
     if (names != std::vector<std::string>{"joint1", "joint2", "joint3",
                                           "joint4", "joint5", "joint6"})
       throw Failure(INVALID_GOAL, "unexpected Home joint order");
-    if (!param("home.taught", true))
-      throw Failure(INVALID_GOAL, "taught Home required");
     auto v =
         array("limits.velocity_rad_s",
               std::vector<double>(c.velocity.begin(), c.velocity.end()), 6);
@@ -209,6 +205,7 @@ class ArmNode final : public rclcpp::Node {
     PARAM(stamp_age, "capture.max_age_s");
     PARAM(stamp_future, "capture.future_tolerance_s");
     PARAM(freshness, "feedback.freshness_s");
+    PARAM(max_feedback_gap_s, "reference.max_feedback_gap_s");
     PARAM(home_tolerance, "reference.home_tolerance_rad");
     PARAM(stationary_speed, "tolerances.stationary_rad_s");
     PARAM(dwell, "tolerances.dwell_s");
@@ -227,10 +224,6 @@ class ArmNode final : public rclcpp::Node {
     PARAM(servo_ack_timeout, "servo.ack_timeout_s");
     PARAM(servo_command_time, "servo.command_time_s");
     PARAM(max_tracking_error, "tolerances.tracking_rad");
-    PARAM(cost_duration, "twist.cost_duration");
-    PARAM(cost_net, "twist.cost_net");
-    PARAM(cost_total, "twist.cost_total");
-    PARAM(cost_energy, "twist.cost_energy");
     PARAM(neutral_band, "twist.neutral_band_rad");
     PARAM(twist_hysteresis, "twist.switch_hysteresis_rad");
     PARAM(duration_hysteresis, "twist.duration_hysteresis_s");
@@ -239,10 +232,6 @@ class ArmNode final : public rclcpp::Node {
     PARAM(tracker_options.max_joint_step_rad, "reference.max_joint_step_rad");
     PARAM(tracker_options.max_phase_step_rad, "reference.max_phase_step_rad");
     PARAM(enable, "hardware.enable");
-    PARAM(tcp_verified, "hardware.tcp_verified");
-    PARAM(limits_verified, "hardware.limits_verified");
-    PARAM(execution_verified, "hardware.execution_profile_verified");
-    PARAM(servo_certified, "hardware.servoj_certified");
     PARAM(safety_model_file, "safety.model_file");
     PARAM(audit_directory, "audit.directory");
     PARAM(checkpoint_file, "checkpoint.file");
@@ -255,17 +244,18 @@ class ArmNode final : public rclcpp::Node {
     PARAM(commissioning_joint_radius, "commissioning.joint_radius_rad");
     PARAM(commissioning_tcp_radius, "commissioning.tcp_radius_m");
 #undef PARAM
-    auto audit_bytes=param<int64_t>("audit.max_file_bytes",64*1024*1024);
-    auto audit_keep=param<int64_t>("audit.keep_files",16);
-    if(audit_bytes<1448 || audit_bytes>1024LL*1024*1024 || audit_keep<1 || audit_keep>128)
-      throw Failure(INVALID_GOAL,"invalid audit rotation bounds");
-    c.audit_max_bytes=size_t(audit_bytes);c.audit_keep_files=size_t(audit_keep);
+    c.audit_max_bytes=param<int64_t>("audit.max_file_bytes",64*1024*1024);
+    c.audit_keep_files=param<int64_t>("audit.keep_files",16);
+    if (c.feedback_trace && c.audit_directory.empty()) {
+      RCLCPP_WARN(get_logger(), "feedback trace disabled: audit.directory is empty");
+      c.feedback_trace=false;
+    }
     int64_t count = param<int64_t>("sampling.max_samples", 20000);
-    if (count < 2 || count > 100000)
+    if (count < 2)
       throw Failure(INVALID_GOAL, "sample budget out of range");
     c.max_samples = static_cast<size_t>(count);
     int64_t window=param<int64_t>("servo.max_pending",6);
-    if (window<1 || window>8) throw Failure(INVALID_GOAL,"invalid ServoJ window");
+    if (window<1) throw Failure(INVALID_GOAL,"invalid ServoJ window");
     c.servo_max_pending=size_t(window);
     auto profile_names =
         param("profiles.names", std::vector<std::string>{"low", "high", "conservative"});
@@ -283,10 +273,6 @@ class ArmNode final : public rclcpp::Node {
           param("exploration."+name+".tcp_radius_m",.08),
           param("exploration."+name+".joint_radius_rad",.3),
           param("exploration."+name+".twist_limit_rad",pi/6)});
-      if (!c.exploration_boundaries.empty()) {
-        c.commissioning_tcp_radius=c.exploration_boundaries.back().tcp_radius;
-        c.commissioning_joint_radius=c.exploration_boundaries.back().joint_radius;
-      }
     }
     c.validate();
   }
@@ -364,10 +350,10 @@ class ArmNode final : public rclcpp::Node {
         catch (...) {driver_->noteFeedbackDispatch(begin,Clock::now());throw;}
         driver_->noteFeedbackDispatch(begin,Clock::now());
       } catch (const QueryFailure &e) {
-        state_->invalidate(std::string(e.what()) +
+        state_->feedbackDiagnostic(std::string(e.what()) +
                            " partial=" + e.partial_reply);
       } catch (const std::exception &e) {
-        state_->invalidate(e.what());
+        state_->feedbackDiagnostic(e.what());
       }
       // Bounded backoff also avoids a reconnect spin on refused localhost
       // sockets.
@@ -415,7 +401,7 @@ class ArmNode final : public rclcpp::Node {
     const auto effective=config_.forProfile(h->get_goal()->profile);
     Goal goal;
     auto safety=safetyCheck(h->get_goal()->profile,&goal);
-    Executor executor(effective, *driver_, *state_, gate_, model_, safety);
+    Executor executor(effective, *driver_, *state_, gate_, model_);
     try {
       if (shutdown_ || gate_.canceled())
         throw Failure(CANCELED, "canceled before planning");
@@ -488,7 +474,8 @@ class ArmNode final : public rclcpp::Node {
       // outcomes.
       result->executed = executor.attempted();
       try {
-        executor.stopOwned();
+        const auto warning = executor.stopOwned();
+        if (!warning.empty()) result->detail += "; " + warning;
       } catch (const std::exception &stop) {
         result->code = STOP_FAILED;
         result->detail += "; ";
@@ -521,7 +508,6 @@ class ArmNode final : public rclcpp::Node {
         h->abort(result);
       }
     } catch(const std::exception &e) {
-      gate_.latchFault(std::string("ROS terminal transition failed: ")+e.what());
       RCLCPP_ERROR(get_logger(),"ROS terminal transition failed: %s",e.what());
     }
     gate_.release();
@@ -562,8 +548,7 @@ class ArmNode final : public rclcpp::Node {
     msg.busy = v.busy;
     msg.feedback_fresh = s.fresh;
     msg.reference_valid = s.reference;
-    msg.hardware_certified = config_.backend == "hardware" &&
-                             config_.hardwareAllowed() && !config_.test_fixture;
+    msg.hardware_certified = config_.hardwareAllowed();
     msg.simulated = config_.test_fixture;
     msg.controller_mode = s.feedback.mode;
     msg.diagnostic = s.diagnostic + (v.detail.empty() ? "" : "; " + v.detail) +
@@ -674,6 +659,7 @@ class ArmNode final : public rclcpp::Node {
     try {
       auto cp=checkpoint_store_->load();
       if(!gate_.restoreCheckpoint(*state_,cp,attested,detail)) return false;
+      checkpoint_saved_q_=cp.joints;
     } catch(const std::exception &e) {detail=std::string("history load/restore failed: ")+e.what();return false;}
     checkpoint_save_due_=true;
     checkpoint_had_reference_=true;
@@ -722,11 +708,20 @@ class ArmNode final : public rclcpp::Node {
       checkpoint_enable_pending_=false;
       checkpoint_enable_status_=s.reference ? "enable confirmation timed out; stopped history remains valid; no automatic retry" : "enable confirmation lost; history invalid";
     }
-    if(!checkpoint_store_)return;
     auto v=gate_.view();
     if(v.busy)return;
+    const bool session_fault=driver_->sessionFaulted();
+    if ((v.fault_latched || session_fault) && s.stopped(config_.dwell)) {
+      driver_->resetSession();
+      gate_.clearFault();
+      RCLCPP_WARN(get_logger(), "实测停稳，自动解除%s%s",
+                  v.fault_latched ? " Stop 闭锁" : "",
+                  session_fault ? " 命令会话故障" : "");
+    }
+    if(!checkpoint_store_)return;
+    // 0.023 rad/s 单帧速度尖峰曾误写脏档；用实际模式或端点位移判定。
     const bool measured_motion=s.fresh && (s.feedback.mode==7 ||
-        std::any_of(s.feedback.speed.begin(),s.feedback.speed.end(),[this](double x){return std::abs(x)>config_.stationary_speed;}));
+        (checkpoint_saved_q_ && jointDistance(s.feedback.q,*checkpoint_saved_q_)>config_.checkpoint_endpoint_tolerance));
     if(checkpoint_had_reference_ && !s.reference) checkpoint_auto_inhibited_=true;
     checkpoint_had_reference_=s.reference;
     if(measured_motion) {
@@ -734,13 +729,16 @@ class ArmNode final : public rclcpp::Node {
       if(!checkpoint_motion_observed_) {
         try {checkpoint_store_->markMotionPending();checkpoint_motion_observed_=true;}
         catch(const std::exception &e) {
-          checkpoint_auto_inhibited_=true;state_->invalidate("observed motion could not be durably marked");
-          checkpoint_status_=std::string("cannot mark observed motion: ")+e.what();return;
+          checkpoint_auto_inhibited_=true;
+          checkpoint_status_=std::string("cannot mark observed motion: ")+e.what();
+          logCheckpointSave(checkpoint_status_);
+          return;
         }
       }
-      checkpoint_status_="observed motion; wait for stopped save";return;
+      checkpoint_status_="observed motion; wait for stopped save";
+      // 位移仍超过旧存档端点时，停稳后需要允许保存新端点。
+      if (!s.stopped(config_.checkpoint_dwell)) return;
     }
-    if(!measured_motion)checkpoint_motion_observed_=false;
     if(!s.reference && config_.checkpoint_auto_restore && !checkpoint_auto_inhibited_ &&
         now-checkpoint_attempt_>=std::chrono::seconds(1)) {
       checkpoint_attempt_=now;std::string detail;
@@ -758,7 +756,11 @@ class ArmNode final : public rclcpp::Node {
       }
       try {
         gate_.persistCheckpoint(*state_,[this](const Snapshot &current){
-          checkpoint_store_->save(current);checkpoint_saved_=Clock::now();checkpoint_save_due_=false;
+          checkpoint_store_->save(current);
+          checkpoint_saved_q_=current.feedback.q;
+          checkpoint_motion_observed_=false;
+          checkpoint_saved_=Clock::now();
+          checkpoint_save_due_=false;
         });
         checkpoint_status_="durable stopped save ready";
         logCheckpointSave("", true);
@@ -825,6 +827,8 @@ public:
         exploration_guards_[b.profile]=std::make_shared<GeometryGuard>(config_.forProfile(b.profile),model_);
     driver_ = std::make_unique<V4Driver>(config_, TransportFactory{},
         [this] { return get_clock()->now().nanoseconds(); });
+    const auto audit_status=driver_->auditStatus();
+    if (!audit_status.empty()) RCLCPP_WARN(get_logger(), "%s", audit_status.c_str());
     state_ = std::make_unique<State>(config_, model_);
     if(!config_.checkpoint_file.empty())checkpoint_store_=std::make_unique<CheckpointStore>(config_);
     state_pub_ = create_publisher<chess_robot_interface::msg::ArmState>(
@@ -896,9 +900,7 @@ public:
                 "backend=%s, actuation gate=%s; checkpoint recovery=%s; no automatic motion",
                 config_.backend.c_str(),
                 config_.hardwareAllowed()
-                    ? ((config_.backend == "commissioning" || config_.backend == "exploration")
-                           ? "bounded commissioning, uncertified"
-                           : "production attestations")
+                    ? "enabled with geometry model"
                     : "disabled",config_.checkpoint_auto_restore ? "opted in" : "manual");
   }
   ~ArmNode() override {

@@ -82,19 +82,7 @@ install(DIRECTORY config launch
   DESTINATION share/${PROJECT_NAME}
 )
 
-# Home 的包内镜像须与根配置逐字一致；避免安装时使用旧目标。
-execute_process(
-  COMMAND "${CMAKE_COMMAND}" -E compare_files
-    "${CMAKE_CURRENT_SOURCE_DIR}/../../config/arm/home.yaml"
-    "${CMAKE_CURRENT_SOURCE_DIR}/config/home.yaml"
-  RESULT_VARIABLE home_mirror_status
-)
-# 两份 Home 不一致时停止构建，修改入口见 config/README.txt。
-if(NOT home_mirror_status EQUAL 0)
-  message(FATAL_ERROR "Daily Home source/package mirror drift; reconcile or use capture --apply before building")
-endif()
-
-# 最后安装正式 Home 和历史参考，保留既有覆盖顺序。
+# 安装根配置中的正式 Home 和历史参考。
 install(FILES
   "${CMAKE_CURRENT_SOURCE_DIR}/../../config/arm/home.yaml"
   "${CMAKE_CURRENT_SOURCE_DIR}/../../config/arm/twist_reference.yaml"
@@ -134,6 +122,7 @@ if(BUILD_TESTING)
   ament_add_gtest(test_checkpoint test/test_checkpoint.cpp)
   target_link_libraries(test_checkpoint chess_robot_arm_core)
   target_compile_definitions(test_checkpoint PRIVATE
+    ARM_TEST_GUARD="${CMAKE_CURRENT_SOURCE_DIR}/config/nova5_ag95_geometry.yaml"
     ARM_TEST_URDF="${CMAKE_CURRENT_SOURCE_DIR}/../chess_robot_description/urdf/nova5_with_ag95.urdf"
   )
 

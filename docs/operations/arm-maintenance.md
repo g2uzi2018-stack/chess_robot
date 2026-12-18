@@ -78,26 +78,14 @@ Ctrl+C、超时、运动反馈故障或不明确的 ACK，会发送 Stop 并尝�
 ```bash
 # 现场示教好姿态后采集，默认只保存候选
 bash tools/arm/arm_capture_home.sh
-# 采集并写入正式 Home；先备份旧 YAML 和 JSON
-bash tools/arm/arm_capture_home.sh --apply
 ```
 
 连续采集默认 3 秒、至少 100 个唯一反馈帧，要求 mode=4/5、低速、无反馈中断且关节漂移
 不超限。位置取逐轴中位数，保存反馈 CSV、候选 YAML 和来源 JSON，输出目录在 `runs`。
-采集不发送任何控制器写入指令。`--apply` 仅更新本地 `config/arm/home.yaml` 及
-`home_reference.json`和包内 `src/chess_robot_arm/config/home.yaml` 镜像，保留三份旧文件备份，不会移动机械臂或清零编码器/扭转参考；不写 `config/arm/twist_reference.yaml`。
+采集不发送任何控制器写入指令。根 `config/arm/home.yaml` 为节点的正式日常目标源，来源 JSON 和原始采样随目标维护，历史基准由 `config/arm/twist_reference.yaml` 保存。
+当前维护工具的 --apply、validate_home.py 及依赖该验证器的启动器要求包内旧镜像和 taught 字段，须适配根配置后才能应用或检查当前正式目标。候选采集仍提供关节读数与来源资料。
+普通安装目录 launch 加载构建时安装的 Home，因此正式目标变更后需重新安装配置。完整流程见[日常操作](arm-quickstart.md)。
 
-正式Home、来源JSON与包内镜像的更新使用临时文件替换、fsync、各文件独立回滚及 `.home_update_pending` 标记；回滚不完整时保留标记并拒绝继续使用。`--apply`只接受项目正式路径与完整镜像/历史基准布局，不应用到安装目录副本。
-若掉电留下标记，先按标记路径检查备份并完成恢复；工具会拒绝继续使用不明确的 Home。
-采集 Home 不等于证明线缆中性、姿态向下或回程无碰撞，需要现场确认所采姿态。
-
-业务节点启动时加载自己的参数，采集不偷偷修改其内存或安装目录配置。日常目标为 `home.joint_positions_rad`，历史基准为 `reference.joint_positions_rad`；更新前者不清零历史，后者不得由日常采集工具修改。
-
-```bash
-python3 tools/arm/validate_home.py --root /home/kuang/workspace/chess_robot
-```
-
-验证器只读检查来源类型/帧数与目标一致、六轴值/顺序/限位、镜像漂移与中断标记，不连接控制器，也不证明CSV真实性或物理中性。更新后使用受控启动入口加载根正式源；普通安装目录launch则需先重新安装配置。完整流程见[日常操作](arm-quickstart.md)。
 采集工具虽不发送写命令，仍直接读取控制器反馈；维护前核对反馈连接所有权，避免与活跃实例争用。
 
 ## 5 配置与独立运行

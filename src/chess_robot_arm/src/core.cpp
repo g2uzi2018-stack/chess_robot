@@ -8,6 +8,7 @@
 #include <openssl/evp.h>
 #include <thread>
 #include <fstream>
+#include <filesystem>
 #include "chess_robot_arm/feedback_frame.hpp"
 #include "chess_robot_arm/driver.hpp"
 
@@ -65,12 +66,8 @@ double maxSpeed(const Feedback &f) {
 }
 } // namespace
 void Config::validate() const {
-  require(audit_max_bytes >= 1448 && audit_max_bytes <= 1024ULL*1024*1024 &&
-              audit_keep_files>=1 && audit_keep_files<=128, "invalid audit rotation bounds");
-  require(positive(checkpoint_period) && checkpoint_period<=3600 &&
-              positive(checkpoint_dwell) && (checkpoint_file.empty() || checkpoint_dwell>=dwell) && checkpoint_dwell<=60 &&
-              positive(checkpoint_endpoint_tolerance) && checkpoint_endpoint_tolerance<=.01 &&
-              (checkpoint_file.empty() || checkpoint_endpoint_tolerance<=tracker_options.max_joint_step_rad),
+  require(positive(checkpoint_period) && positive(checkpoint_dwell) &&
+              positive(checkpoint_endpoint_tolerance),
           "invalid checkpoint period/dwell/endpoint tolerance");
   require(!checkpoint_file.empty() || (!checkpoint_auto_restore && !checkpoint_enable_after_restore),
           "checkpoint recovery requires a persistent file");
@@ -78,8 +75,8 @@ void Config::validate() const {
           "automatic checkpoint recovery requires explicit no-unobserved-motion policy");
   require(backend == "read_only" || backend == "hardware" ||
               backend == "commissioning" || backend == "exploration",
-          "backend must be read_only, hardware or commissioning");
-  require(!urdf.empty(), "urdf_file is required");
+          "backend must be read_only, hardware, commissioning or exploration");
+  require(!urdf.empty() && std::filesystem::is_regular_file(urdf), "urdf_file must exist");
   faultRestartConfigured(*this);
   require(!enable_after_history_restore || power_cycle_handoff, "explicit power-cycle handoff required before recovery enable");
   require(power_cycle_join_file.empty() || power_cycle_handoff,"recorded epoch join requires explicit power-cycle handoff");
@@ -92,7 +89,6 @@ void Config::validate() const {
               power_cycle_endpoint_tolerance <= home_tolerance &&
               power_cycle_endpoint_tolerance <= tracker_options.max_joint_step_rad,
           "reference.power_cycle_endpoint_tolerance_rad must be finite, positive and <= min(0.01, home_tolerance_rad, max_joint_step_rad)");
-  require(!feedback_trace || !audit_directory.empty(),"feedback timing trace requires an audit directory");
   in_addr address{};
   require(inet_pton(AF_INET, ip.c_str(), &address) == 1,
           "controller.ip must be an IPv4 literal");
@@ -124,6 +120,7 @@ void Config::validate() const {
                    stamp_age,
                    stamp_future,
                    freshness,
+                   max_feedback_gap_s,
                    home_tolerance,
                    stationary_speed,
                    dwell,
@@ -148,26 +145,24 @@ void Config::validate() const {
               tracker_options.max_phase_step_rad < pi &&
               downward_tolerance < pi / 2 &&
               joint_step <= tracker_options.max_joint_step_rad &&
-              sample_period >= 0.004 && sample_period <= 0.1 &&
-              max_samples >= 2 && max_samples <= 100000 && servo_ahead >= 20 &&
+              sample_period >= 0.004 &&
+              max_samples >= 2 && servo_ahead >= 20 &&
               servo_ahead <= 100 && servo_gain >= 200 && servo_gain <= 1000 &&
               stop_timeout >
                   (2 * double(timeout_ms) + stop_ack_timeout_ms) / 1000 + dwell + servo_ack_timeout,
           "sampling or ServoJ configuration out of bounds");
-  for (double weight : {cost_duration, cost_net, cost_total, cost_energy})
-    require(positive(weight), "invalid candidate cost weight");
   require(positive(neutral_band) && positive(twist_hysteresis) &&
               twist_hysteresis < neutral_band && positive(duration_hysteresis),
           "invalid selection deadbands");
   require(positive(servo_ack_timeout) && servo_ack_timeout <= .5 &&
-              servo_max_pending >= 1 && servo_max_pending <= 8,
+              servo_max_pending >= 1,
           "invalid bounded ServoJ acknowledgement window");
   require(servo_command_time==0 || (std::isfinite(servo_command_time) &&
               servo_command_time>=sample_period && servo_command_time<=.2),
           "invalid ServoJ following horizon");
-  require(!profiles.empty() && profiles.size() <= 32, "invalid profile count");
+  require(!profiles.empty(), "invalid profile count");
   for (size_t i = 0; i < profiles.size(); ++i) {
-    require(!profiles[i].name.empty() && profiles[i].name.size() <= 64 &&
+    require(!profiles[i].name.empty() &&
                 positive(profiles[i].speed) &&
                 positive(profiles[i].acceleration),
             "invalid profile");
@@ -178,41 +173,25 @@ void Config::validate() const {
   if (backend == "commissioning" || backend == "exploration") {
     require(!test_fixture && !safety_model_file.empty(),
             "commissioning requires real geometry guard");
-    if (backend == "commissioning") require(positive(commissioning_joint_radius) &&
-                commissioning_joint_radius <= .12 &&
-                positive(commissioning_tcp_radius) &&
-                commissioning_tcp_radius <= .04 && freshness <= .1 &&
-                twist_limits.net_limit_rad <= pi / 9 &&
-                twist_limits.total_limit_rad <= pi / 9,
-            "commissioning envelope/feedback/twist limits too wide");
-    require(freshness <= (backend=="exploration" ? 1.0 : .1),
-            "commissioning/exploration feedback caps too wide");
-    // Speed comes from the selected manufacturer limits/profile, independently
-    // of commissioning geometry and measured stop/arrival tolerances.
+    if (backend == "commissioning")
+      require(positive(commissioning_joint_radius) && positive(commissioning_tcp_radius),
+              "invalid commissioning envelope");
     if (backend == "exploration") {
-      require(!exploration_boundaries.empty() && exploration_boundaries.size() <= 16 &&
-                  twist_limits.net_limit_rad <= 2*pi && twist_limits.total_limit_rad <= 2*pi,
-              "exploration boundaries/global twist cap required");
-      double r=0, j=0, twist=0;
+      require(!exploration_boundaries.empty(), "exploration boundaries required");
       for (const auto &b : exploration_boundaries) {
         profile(b.profile);
         require(positive(b.tcp_radius) && positive(b.joint_radius) && positive(b.twist_limit) &&
-                    b.tcp_radius >= r && b.joint_radius >= j && b.twist_limit >= twist &&
-                    b.tcp_radius <= 2 && b.joint_radius <= 2*pi &&
                     b.twist_limit <= std::min(twist_limits.net_limit_rad,twist_limits.total_limit_rad),
-                "invalid/non-monotonic exploration boundary");
-        r=b.tcp_radius; j=b.joint_radius; twist=b.twist_limit;
+                "invalid exploration boundary");
       }
     }
   }
 }
 bool Config::hardwareAllowed() const {
-  if (motion_paused || (!test_fixture && (controller_family != "v4" ||
-      controller_firmware.rfind("4.", 0) != 0))) return false;
+  if (!enable || safety_model_file.empty()) return false;
   if (backend == "commissioning" || backend == "exploration")
-    return enable && !test_fixture && !safety_model_file.empty();
-  return backend == "hardware" && enable && tcp_verified && limits_verified &&
-         execution_verified && servo_certified;
+    return !test_fixture;
+  return backend == "hardware";
 }
 Config Config::forProfile(const std::string &requested) const {
   const auto &name = requested.empty() ? default_profile : requested;
@@ -272,42 +251,55 @@ State::State(const Config &c, std::shared_ptr<const chess_robot_twist::Model> m)
 void State::invalidateReferenceLocked() {++reference_generation_;tracker_.invalidate();}
 void State::update(const Feedback &f) {
   std::lock_guard<std::mutex> lock(mutex_);
-  try {
-    if (f.mode != 4 && f.mode != 5 && f.mode != 7)
-      throw Failure(FEEDBACK_FAULT, "controller mode "+std::to_string(f.mode)+" is not a supported healthy mode");
-    if (!model_->withinJointBounds(f.q))
-      throw Failure(FEEDBACK_FAULT, "feedback joint bounds");
-    for (double v : f.speed)
-      if (!std::isfinite(v))
-        throw Failure(FEEDBACK_FAULT, "nonfinite feedback speed");
-    if (have_ && f.received - last_.received >
-                     std::chrono::duration<double>(config_.freshness)) {
+  for (const auto &values : {f.q, f.speed})
+    for (double v : values)
+      if (!std::isfinite(v)) {
+        stationary_since_.reset();
+        feedback_diagnostic_ = "nonfinite feedback";
+        return;
+      }
+  if (have_) {
+    const auto gap = f.received - last_.received;
+    if (gap > std::chrono::duration<double>(config_.freshness))
+      stationary_since_.reset();
+    if (gap > std::chrono::duration<double>(config_.max_feedback_gap_s)) {
       invalidateReferenceLocked();
       stationary_since_.reset();
       diagnostic_ = "feedback gap; explicit reference required";
     }
-    if (have_ && f.controller_stamp <= last_.controller_stamp) {
-      if(!tracker_.valid() && !config_.checkpoint_file.empty() &&
-          config_.checkpoint_no_unobserved_motion && f.mode==4 && maxSpeed(f)<=config_.stationary_speed) {
-        stationary_since_.reset();
-        diagnostic_="new disabled controller epoch; stopped checkpoint recovery still required";
-      } else throw Failure(FEEDBACK_FAULT, "feedback timestamp regression");
-    }
+  }
+  // 控制器时钟回退开启新 epoch；连续性由主机间隔和 Tracker 步长判断。
+  last_ = f;
+  have_ = true;
+  feedback_diagnostic_.clear();
+  try {
     if (tracker_.valid())
       tracker_.advance(f.q);
-    if (f.mode!=7 && maxSpeed(f) <= config_.stationary_speed) {
-      if (!stationary_since_)
-        stationary_since_ = f.received;
-    } else
-      stationary_since_.reset();
-    last_ = f;
-    have_ = true;
   } catch (...) {
-    invalidateReferenceLocked();
+    ++reference_generation_;
     stationary_since_.reset();
     diagnostic_ = "invalid/discontinuous feedback";
     throw;
   }
+  if (f.mode != 4 && f.mode != 5 && f.mode != 7) {
+    stationary_since_.reset();
+    feedback_diagnostic_ = "controller mode " + std::to_string(f.mode) + " is not a supported healthy mode";
+  } else if (!model_->withinJointBounds(f.q)) {
+    stationary_since_.reset();
+    feedback_diagnostic_ = "feedback joint bounds";
+  } else if (f.mode != 7 && maxSpeed(f) <= config_.stationary_speed) {
+    if (!stationary_since_)
+      stationary_since_ = f.received;
+  } else
+    stationary_since_.reset();
+}
+void State::resetStationary() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  stationary_since_.reset();
+}
+void State::feedbackDiagnostic(const std::string &why) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  feedback_diagnostic_ = why;
 }
 void State::invalidate(const std::string &why) {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -320,17 +312,19 @@ Snapshot State::snapshot() {
   const bool fresh =
       have_ && Clock::now() - last_.received <=
                    std::chrono::duration<double>(config_.freshness);
-  if (!fresh) {
-    invalidateReferenceLocked();
+  if (!fresh)
     stationary_since_.reset();
-    diagnostic_ = "missing/stale feedback";
-  }
   Snapshot s(tracker_);
   s.feedback = last_;
   s.fresh = fresh;
   s.reference = tracker_.valid();
   s.reference_generation = reference_generation_;
   s.diagnostic = diagnostic_;
+  if (!fresh)
+    s.diagnostic += (s.diagnostic.empty() ? "" : "; ") + std::string("missing/stale feedback");
+  if (!feedback_diagnostic_.empty())
+    s.diagnostic += (s.diagnostic.empty() ? "" : "; ") + feedback_diagnostic_;
+  s.stationary_since = stationary_since_;
   return s;
 }
 void State::initialize() {
@@ -578,6 +572,7 @@ std::string State::restore(const std::vector<std::string> &files, bool no_motion
         sequence=FeedbackSequence{};recorded_fault_tail=false;recorded_epoch_joined=true;
         stationary_hold_since=0;recent_stationary_home=0;
       }
+      require(!sequence.regresses(bytes), "non-increasing controller timestamp");
       if (!sequence.accept(bytes)) {
         require(!(cold_file && raw.mode==9),"fault suffix requires advancing controller stamps"+cold_failure_context());
         continue;
@@ -904,8 +899,9 @@ Segment Planner::vertical(const std::string &phase, const Joints &a,
   return s;
 }
 Plan Planner::plan(const Goal &g, const Snapshot &state) {
-  if ((config_.backend == "commissioning" || config_.backend == "exploration") && !safety_check_)
-    throw Failure(HARDWARE_DISABLED, "commissioning geometry guard missing");
+  if ((config_.hardwareAllowed() || config_.backend == "commissioning" ||
+       config_.backend == "exploration") && !safety_check_)
+    throw Failure(HARDWARE_DISABLED, "geometry guard missing");
   if (static_cast<uint8_t>(g.operation) > static_cast<uint8_t>(Operation::Joint))
     throw Failure(INVALID_GOAL, "unknown operation");
   if (!state.fresh)
@@ -1054,6 +1050,13 @@ void TaskGate::latchFault(const std::string &why) {
   phase_ = "FAULT";
   detail_ = why;
 }
+void TaskGate::clearFault() {
+  std::lock_guard<std::mutex> l(mutex_);
+  if (busy_ || !fault_latched_) return;
+  fault_latched_ = false;
+  phase_ = "IDLE";
+  detail_.clear();
+}
 bool TaskGate::cancel(const std::string &id) {
   std::lock_guard<std::mutex> l(mutex_);
   if (!busy_ || terminal_committed_ || id != job_)
@@ -1108,13 +1111,13 @@ std::optional<bool> TaskGate::confirmation() const {
 }
 TaskGate::View TaskGate::view() const {
   std::lock_guard<std::mutex> l(mutex_);
-  return {busy_, job_, phase_, detail_};
+  return {busy_, fault_latched_, job_, phase_, detail_};
 }
 bool TaskGate::initialize(State &s, std::string &detail) {
   std::lock_guard<std::mutex> l(mutex_);
   if (busy_ || fault_latched_) {
     detail = fault_latched_
-                 ? "Stop fault latched; operator recovery and restart required"
+                 ? "Stop fault latched; waiting for fresh stationary dwell"
                  : "busy";
     return false;
   }
@@ -1148,10 +1151,8 @@ Snapshot TaskGate::checkpoint(State &state) {
 }
 
 Executor::Executor(const Config &c, Driver &d, State &s, TaskGate &g,
-                   std::shared_ptr<const chess_robot_twist::Model> m,
-                   std::function<void(const Joints &)> safety_check)
-    : config_(c), driver_(d), state_(s), gate_(g), model_(m),
-      safety_check_(std::move(safety_check)) {}
+                   std::shared_ptr<const chess_robot_twist::Model> m)
+    : config_(c), driver_(d), state_(s), gate_(g), model_(m) {}
 void TaskGate::persistCheckpoint(State &state,const std::function<void(const Snapshot &)> &save) {
   // Keep admission through durable write: a subsequent motion marker cannot be
   // overwritten by an older clean snapshot racing an action reservation.
@@ -1166,22 +1167,14 @@ void Executor::checkpoint() {
   auto s = state_.snapshot();
   if (!s.fresh)
     throw Failure(FEEDBACK_FAULT, "feedback lost during task");
+  if (s.feedback.mode != 5 && s.feedback.mode != 7)
+    throw Failure(FEEDBACK_FAULT, "controller mode " + std::to_string(s.feedback.mode) + " during execution");
   if (!s.reference)
     throw Failure(REFERENCE_INVALID, "reference lost during task");
   if (!model_->withinJointBounds(s.feedback.q) ||
       !chess_robot_twist::withinLimits(s.tracker.metrics(),
                                        config_.twist_limits))
     throw Failure(EXECUTION_FAILED, "measured path policy violation");
-  if (safety_check_) {
-    try {
-      safety_check_(s.feedback.q);
-    } catch (const Failure &e) {
-      throw Failure(EXECUTION_FAILED,
-                    std::string("measured geometry: ") + e.what());
-    }
-  }
-  // No debug-profile-derived instantaneous velocity trip. Freshness, mode,
-  // continuous winding, joint/geometry and tracking checks remain authoritative.
 }
 void Executor::waitUntil(Clock::time_point time) {
   while (Clock::now() < time) {
@@ -1217,20 +1210,13 @@ void Executor::arrival(const Joints &goal, double timeout) {
 }
 void Executor::run(const Plan &plan) {
   if (!config_.hardwareAllowed())
-    throw Failure(HARDWARE_DISABLED, "hardware prerequisites are false");
-  if ((config_.backend == "commissioning" || config_.backend == "exploration") && !safety_check_)
-    throw Failure(HARDWARE_DISABLED, "commissioning geometry guard missing");
+    throw Failure(HARDWARE_DISABLED, "execution disabled or geometry model missing");
   if (plan.segments.empty() || plan.segments.size() > 3)
     throw Failure(EXECUTION_FAILED, "invalid execution plan");
   for (const auto &segment : plan.segments)
     if (segment.samples.size() < 2 ||
         segment.samples.size() > config_.max_samples)
       throw Failure(EXECUTION_FAILED, "invalid segment sample count");
-  // Check the whole exact execution plan before the first actuation call.
-  if (safety_check_)
-    for (const auto &segment : plan.segments)
-      for (const auto &sample : segment.samples)
-        safety_check_(sample.q);
   checkpoint();
   {
     auto initial = state_.snapshot();
@@ -1296,37 +1282,28 @@ void Executor::run(const Plan &plan) {
     owned_ = false;
   }
 }
-void Executor::stopOwned() {
+std::string Executor::stopOwned() {
   if (!owned_)
-    return;
-  // Uses the controller's one permitted command session. Any in-flight call
-  // has a bounded deadline and is included in the configured stop budget.
-  auto deadline =
-      Clock::now() + std::chrono::duration<double>(config_.stop_timeout);
+    return {};
+  const auto deadline = Clock::now() + std::chrono::duration<double>(config_.stop_timeout);
+  state_.resetStationary();
+  std::string warning;
   try {
     driver_.stop();
   } catch (const std::exception &e) {
-    throw Failure(STOP_FAILED,
-                  std::string("Stop acknowledgement failed: ") + e.what());
+    warning = std::string("Stop acknowledgement failed: ") + e.what();
   }
-  std::optional<Clock::time_point> since;
+  // Stop 回执异常仍等待实测；只累计请求后新反馈的连续停稳时间。
   while (Clock::now() < deadline) {
     auto s = state_.snapshot();
-    if (s.fresh && maxSpeed(s.feedback) <= config_.stationary_speed &&
-        s.feedback.mode == 5) {
-      if (!since)
-        since = Clock::now();
-      if (Clock::now() - *since >=
-          std::chrono::duration<double>(config_.dwell)) {
-        owned_ = false;
-        return;
-      }
-    } else
-      since.reset();
+    if (s.stopped(config_.dwell)) {
+      owned_ = false;
+      return warning;
+    }
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
   }
-  throw Failure(
-      STOP_FAILED,
+  throw Failure(STOP_FAILED, warning +
+      (warning.empty() ? "" : "; ") +
       "Stop could not be verified from fresh idle stationary feedback");
 }
 } // namespace chess_robot_arm

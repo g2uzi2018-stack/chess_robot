@@ -7,7 +7,7 @@
    - 运动统一经 `/arm/move` → Planner → 厂家FK/IK（正/逆运动学）→ 几何/扭转检查 → Executor → ServoJ。
    - 维护MovJ绕开业务检查，不参与本流程；到Home不清零扭转。
 2. **当前现场与模板**
-   - 当前 `.runtime/arm.yaml` 为exploration、反馈1.0s；仓库模板仍只读/暂停，认证标志false。
+   - 当前 `.runtime/arm.yaml` 为exploration、反馈1.0s；仓库模板默认只读，hardware.enable=false。
    - 现场profile为roundtrip_low/high/alignment，规划速度/加速度cap分别0.3/1.0/0.4；默认roundtrip_low。
    - 现场ServoJ aheadtime=50、gain=500，command_time_s=0表示使用30ms发送周期；探索模板的100/200不是现场值。
    - 旧1秒加载批次没有新增运动资格；后续一次下降记录不扩展为本工具完整范围验收，见[版本与范围](../../runs/records/validation/README.md)。
@@ -16,8 +16,8 @@
 
 1. **传输与停止**
    - 同一命令连接，30ms发点、最多6条FIFO；ServoJ确认0.15s、普通命令500ms、Stop ACK1500ms、总停止预算4s。
-   - ACK含糊后禁止新运动/重连；原连接有界排空后只尝试一次Stop，并用新鲜低速mode5连续dwell证明停止。
-   - 执行故障结束本批；Stop失败锁定FAULT。保存的旧轨迹仅作证据，不能重放。
+   - 动作 ACK 含糊后原会话只允许 Stop；有界排空后尝试一次 Stop，并用新鲜低速 mode 4/5 连续实测 dwell 证明停止。
+   - 执行故障结束本批；停止预算内无法确认停稳时进入 FAULT，空闲并重新实测停稳后自动解除。保存的旧轨迹仅作证据，不能重放。
 2. **速度与路径**
    - 模板low=0.708rad/s、1.416rad/s²；high=2.36rad/s、4.72rad/s²来自固定官方ROS配置，不是本机绝对限值认证。
    - ServoJ不注入全局百分比速度，速度来自轨迹时间律；跟踪保护0.15rad，停稳速度/dwell不提高。

@@ -1,11 +1,11 @@
 # 真实设备小范围调试的覆盖参数；在基础 arm.yaml、Home 和历史参考之后加载。
 # 读取方为 arm_node；加载方式见包 README。修改后重启生效。
-# 保留暂停和使能的现有默认值；此文件本身不会使能或移动机械臂。
+# 执行开关默认为 false；此文件本身不会使能或移动机械臂。
 chess_robot_arm:
   ros__parameters:
     backend: commissioning      # 使用下方限定范围；需要匹配的 safety.model_file
     hardware:
-      enable: false             # 本模板不开放执行；还受 motion.paused 约束
+      enable: false             # 本模板不开放执行；启用需配置几何模型
     commissioning:
       joint_radius_rad: 0.1     # 各关节相对日常 Home 的最大偏差，弧度
       tcp_radius_m: 0.03        # 工具工作点相对日常 Home 的最大距离，米
