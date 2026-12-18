@@ -8,7 +8,7 @@
 #   bash src/chess_robot_tasks/scripts/run_speed_demo.sh activate
 # activate 会重启当前机械臂服务并恢复原检查点，不清零参考或绕转记录。
 # 执行前须空爪停在正式 Home，且重启期间没有手动移动或断电。
-# 看到 READY_HOME_EMPTY 后，核对输出的速度、加速度与本文件一致。
+# 启动日志 ACTIVE_MOTION_PARAMETERS 记录当前实际速度、加速度与 ServoJ 参数。
 chess_robot_arm:
   ros__parameters:
     # ServoJ 回执容差：现场记录出现 166～201 ms 的短时延迟。

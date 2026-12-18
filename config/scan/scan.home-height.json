@@ -23,7 +23,6 @@
     ]
   ],
   "profile": "roundtrip_low",
-  "expected_approach_clearance_m": 0.0,
   "views": [
     {
       "id": "view1",
@@ -403,13 +402,6 @@
   "rotation_tolerance_rad": 0.005,
   "max_views": 6,
   "guard_file": "/home/kuang/workspace/chess_robot/src/chess_robot_arm/config/nova5_ag95_geometry.yaml",
-  "source_sha256": {
-    "/home/kuang/workspace/chess_robot/src/chess_robot_description/urdf/nova5_with_ag95.urdf": "e49a804dae1419e5e5ab0c9391ed016762900487f2c4d96fcce290894eb89ce1",
-    "/home/kuang/workspace/chess_robot/src/chess_robot_arm/config/nova5_ag95_geometry.yaml": "a3cf4909d9a96debc39a7d21a3deb411cadf61547362c77ea1be073dd9e5dfd3",
-    "/home/kuang/workspace/chess_robot/data/handeye/flange_T_camera.yaml": "9bff5c65446fe35850bc67c309af6008936c72d9cd22647c0f2296451fa7a002",
-    "/home/kuang/workspace/chess_robot/config/arm/home.yaml": "b1e905d04c095fe8f129fb3d55be76e61244a1678f273c4eff0315715ea97143",
-    "/home/kuang/workspace/chess_robot/config/arm/twist_reference.yaml": "b3351566d79d1f6e7ba89948a92b328710ec4a2bc8c53da79106c9e3dcff1174"
-  },
   "draft": false,
   "execution_authorized_for_revision": true,
   "near_line_source": "proposed deliberate exclusion, not derived safety margin",

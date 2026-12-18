@@ -3,6 +3,7 @@
 No ACM is invented: fixed groups and directly connected joint groups are listed
 explicitly, and remaining contacts are reported rather than silently ignored.
 """
+import yaml
 import argparse
 import collections
 import json
@@ -17,7 +18,7 @@ def main():
     sys.path.insert(0,str(args.project/'tools/description'))
     from geometry_report import RobotGeometry
     model=RobotGeometry(args.project/'src/chess_robot_description/urdf/nova5_with_ag95.urdf',[args.project/'src'])
-    home=np.array(json.loads((args.project/'config/arm/home_reference.json').read_text())['joint_positions_rad'])
+    home=np.array(yaml.safe_load((args.project/'config/arm/home.yaml').read_text())['chess_robot_arm']['ros__parameters']['home']['joint_positions_rad'])
     group={'base_link':0,**{f'Link{i}':i for i in range(1,7)}}
     links=[name for name,data in model.geometry.items() if data['collision']]
     for name in links:group.setdefault(name,6)

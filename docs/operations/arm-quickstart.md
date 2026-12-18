@@ -25,7 +25,7 @@ ros2 topic echo /arm/state --once
 | 内容 | 配置与含义 | 更新规则 |
 |---|---|---|
 | 日常返回目标 | `config/arm/home.yaml`，`home.joint_positions_rad` | 已选用新采集姿态；更新目标不清零历史 |
-| 采集来源 | `config/arm/home_reference.json` | 来源类型、帧数与角度须和目标匹配；原始采集数据另存 |
+| 采集来源 | 本次采集目录的 `home_reference.json` 和 `feedback.csv` | 随采集保存；根配置中的历史来源 JSON 保留原采集记录 |
 | 安装参数 | 安装区 share/chess_robot_arm/config/home.yaml | 构建直接安装根 Home 正式源 |
 | 扭转历史基准 | `config/arm/twist_reference.yaml`，`reference.joint_positions_rad` | 保留原v1历史参考；日常Home采集不修改它 |
 
@@ -37,7 +37,7 @@ schema 1 检查点验证文件 SHA、可恢复标记、时间戳、关节、prev
 
 ## 3 更新日常Home
 
-维护采集程序是独立 CMake 构建。当前采集工具的 --apply 与 validate_home.py 仍要求包内镜像和 taught 字段，需适配根配置才能正式应用；候选采集可保留原始资料。构建入口为：
+维护采集程序是独立 CMake 构建；`--apply` 将候选目标原子替换到根 Home。构建入口为：
 
 ```bash
 bash tools/arm/build.sh
@@ -50,7 +50,7 @@ bash tools/arm/build.sh
    bash tools/arm/arm_capture_home.sh --output-dir runs/new_home_candidate
    ```
 
-3. 正式目标由根 Home YAML 维护，同时保留来源 JSON 和原始采样。节点检查 joint1～joint6 的顺序、有限值和 URDF 范围。
+3. 确认候选姿态后，可在停稳的新目标姿态下执行 `bash tools/arm/arm_capture_home.sh --output-dir runs/new_home_apply --apply`。正式目标由根 Home YAML 维护，本次采集目录保留原目标备份、来源 JSON 和原始采样。节点检查 joint1～joint6 的顺序、有限值和 URDF 范围。
 4. 参数在启动时加载，普通 arm.launch.py 从安装目录读取 Home，变更后先重新安装配置。
 
 更新日常Home不调用`initialize_reference`。该服务只能在历史参考姿态且明确可重建真实参考时使用；位置接近本身不能证明没有未观测整圈。
@@ -63,7 +63,7 @@ bash tools/arm/build.sh
 原位恢复还要求操作者真实确认断电期间没有移动、存档相位与当前模型及历史基准一致，且新鲜连续停稳端点匹配。
 端点默认容差 0.005 rad，用于恢复和空闲位移检测；单帧速度尖峰只影响停稳计时，mode 7 或超出存档端点容差才标记观测到运动。标记写失败报告诊断，并保留实测历史。
 
-确认没有其他控制所有者，且当前启动策略符合本次维护目的后，才启动一个实例。直接参数加载方法见[机械臂包](../../src/chess_robot_arm/README.md)，现场覆盖可选择 .runtime/arm.yaml、根 Home 和根历史基准。现有 tools/arm/run_with_checkpoint.sh 还调用依赖旧镜像和 taught 字段的验证器，须更新该工具后才能使用当前根配置。
+确认没有其他控制所有者，且当前启动策略符合本次维护目的后，才启动一个实例。直接参数加载方法见[机械臂包](../../src/chess_robot_arm/README.md)，现场覆盖可选择 .runtime/arm.yaml、根 Home 和根历史基准。使用 `bash tools/arm/run_with_checkpoint.sh` 加载现场配置、根 Home 和历史基准。
 
 `checkpoint.enable_after_restore=false`为纯历史恢复，不发GetErrorID/EnableRobot；mode4可保存/恢复历史，不要求先使能。
 若显式配置为true，启动可能检查报警并发送使能，因此不能当作只读探针。使能失败单独报告；仅新的连续可信停稳端点确认可保留历史，gap、跳变或不可信确认仍失效，不自动反复重试。

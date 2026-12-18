@@ -40,10 +40,8 @@ def load_home(root):
     from arm_controller_fixture import Model  # read-only URDF FK, no fixture instance
     config = root / 'src/chess_robot_arm/config'
     arm = yaml.safe_load((config / 'arm.yaml').read_text())['chess_robot_arm']['ros__parameters']
-    data = yaml.safe_load((config / 'home.yaml').read_text())['chess_robot_arm']['ros__parameters']['home']
-    other = root / 'config/arm/home.yaml'
-    if other.exists() and sha(other) != sha(config / 'home.yaml'):
-        raise ValueError('formal Home YAML copies differ; do not redefine Home')
+    home_file = root / 'config/arm/home.yaml'
+    data = yaml.safe_load(home_file.read_text())['chess_robot_arm']['ros__parameters']['home']
     q = data['joint_positions_rad']
     tcp = np.eye(4)
     tcp[:3, 3] = arm['tcp']['translation_m']
@@ -51,7 +49,7 @@ def load_home(root):
     pose = Model(root).transform(q) @ tcp
     return {'joints_rad': q, 'tcp_m': pose[:3, 3].tolist(),
             'quaternion_xyzw': Rotation.from_matrix(pose[:3, :3]).as_quat().tolist(),
-            'home_yaml_sha256': sha(config / 'home.yaml'), 'arm_parameters': arm}
+            'home_yaml_sha256': sha(home_file), 'arm_parameters': arm}
 
 
 def manifest(home):
@@ -625,7 +623,6 @@ class RosSession:
                  test_fixture=args.fixture, approach_clearance_m=0.0,
                  urdf_file=str(root/'src/chess_robot_description/urdf/nova5_with_ag95.urdf'))
         p['testing'] = {'home_roundtrip_precheck': True}
-        p['motion'] = {'paused': not args.execute}
         p['hardware']['enable'] = args.execute
         explicit_power_handoff=configure_power_cycle_handoff(p,self.power_cycle_evidence,args.execute)
         join_path=getattr(args,'power_cycle_join_audit',None)
@@ -637,8 +634,6 @@ class RosSession:
                 raise ValueError('power-cycle epoch join needs matching evidence SHA and complete audit-chain entry')
             p['reference']['power_cycle_join_file']=str(join_path.resolve())
         p['diagnostics']={'feedback_trace':bool(getattr(args,'feedback_trace',False))}
-        if args.fixture:
-            p['hardware'] = {key: args.execute for key in p['hardware']}
         p['controller'].update(ip=args.controller_ip)
         if args.fixture_endpoints:
             endpoints = json.loads(args.fixture_endpoints.read_text())

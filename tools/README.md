@@ -6,8 +6,7 @@
 | 用途 | 入口 | 说明 |
 | --- | --- | --- |
 | 开发构建 | `bash tools/build.sh [colcon 参数]` | [构建区](../docs/build-layout.txt)，不启动节点 |
-| 独立机械臂维护 | `tools/arm/arm_prepare.sh`、`arm_home.sh`、`arm_capture_home.sh` | [维护操作](../docs/operations/arm-maintenance.md)；只有显式操作选项才写设备或应用配置 |
-| Home 数据核对 | `python3 tools/arm/validate_home.py --root "$PWD"` | 只读核对目标、来源与镜像，不证明实体位置 |
+| 独立机械臂维护 | `tools/arm/arm_prepare.sh`、`arm_home.sh`、`arm_capture_home.sh` | [维护操作](../docs/operations/arm-maintenance.md)；只有显式操作选项才写设备或应用根 Home 配置 |
 | 模型生成与检查 | `tools/description/generate_models.py`、`check_models.py`、`export_browser_model.py` | [模型工作流](../docs/models/urdf-workflow.md)、[网页模型](../docs/models/ag95-browser.md) |
 | 工作空间离线分析 | `bash tools/analysis/run_workspace_study.sh runs/<批次>` | [分析用法和依赖](../docs/operations/workspace-analysis.md) |
 | 业务运动分析 | `tools/analysis/business_node_acceptance.py` | [操作边界](../docs/operations/arm-business-acceptance.md)，不是纯离线工具 |

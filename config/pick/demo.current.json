@@ -2,7 +2,6 @@
   "schema": "xiangqi_pick_stack_config/v1",
   "scan_config": "config/pick/scan.table_contact.json",
   "home_config": "config/arm/home.yaml",
-  "commissioning_review_file": null,
   "confirmation_timeout_s": 300.0,
   "observation_timeout_s": 6.0,
   "home_joint_tolerance_rad": 0.0005,

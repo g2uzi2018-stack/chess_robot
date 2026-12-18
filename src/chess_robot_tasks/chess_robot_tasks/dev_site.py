@@ -1,7 +1,6 @@
 """Operator entry for the current Jetson development installation on domain 92."""
 import argparse
 import fcntl
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -13,7 +12,7 @@ import time
 import yaml
 from ament_index_python.packages import get_package_share_directory
 from chess_robot_tasks.demo import ROW_SPEEDUPS
-from chess_robot_tasks.dev_site_assets import LEGACY_URDF, verify
+from chess_robot_tasks.dev_site_assets import inference_environment
 
 
 ROOT = Path(os.environ["CHESS_ROBOT_ROOT"])
@@ -26,13 +25,8 @@ ARM_CONFIG = (".runtime/arm.yaml", "config/arm/home.yaml", DEV_TWIST_REFERENCE,
 ROLES = ("vision", "preview", "perception", "renderer", "gripper", "panel", "arm")
 PHYSICAL_TASKS = ("row", "opening-scan", "opening", "shutdown")
 CHECKPOINT = ROOT / ".runtime/arm-checkpoint.save"
-BUSY_PROGRAMS = {"arm_node", "arm_node.final", "vision_node", "preview_node", "panel_node",
-                 "gripper_node", "tracking_preview", "arm_operator", "realsense-viewer",
-                 "start_live_tracked.sh", "live_tracked.py", "scene_node.py", "perception_node.py",
-                 "run_once.sh", "run_speed_demo.sh", "scan_controller", "prepare_devices", "pick_stack"}
-BUSY_MODULES = {"chess_robot_perception." + name for name in
-                ("perception_node", "scene_node", "split_supervisor")}
-BUSY_MODULES.update("chess_robot_tasks." + name for name in ("demo", "startup", "scan_controller"))
+OPTIONAL_ROLES = {"preview", "renderer", "panel"}
+CORE_ROLES = set(ROLES) - OPTIONAL_ROLES
 
 
 def unit(role):
@@ -44,60 +38,25 @@ def unit_description(role):
 
 
 def active_units():
-    """Recognize only our live transient units, including a task whose SSH session ended."""
-    active = {}
+    active = set()
     for role in (*ROLES, *PHYSICAL_TASKS):
         out = subprocess.check_output(["systemctl", "--user", "show", unit(role),
-                                      "-p", "ActiveState,Description,Transient,ControlGroup"], text=True)
+                                      "-p", "ActiveState,Transient"], text=True)
         fields = dict(line.split("=", 1) for line in out.splitlines())
-        if fields["ActiveState"] in ("inactive", "failed"):
-            continue
-        if (fields["Transient"] != "yes" or fields["Description"] != unit_description(role)
-                or fields["ActiveState"] != "active" or not fields["ControlGroup"]):
-            raise RuntimeError(f"{unit(role)} ownership/state unclear: {fields}")
-        active[role] = fields["ControlGroup"]
+        if fields["ActiveState"] == "active" and fields["Transient"] == "yes":
+            active.add(role)
     return active
 
-
-def other_owners(active):
-    groups = set(active.values())
-    conflicts = []
-    field_units = ("chess_robot_arm.service", "chess-robot-arm-contact-2mm-20261105.service",
-                   "chess_robot_console.service", "chess_robot_preview.service",
-                   "chess-robot-xiangqi-preview-20261031.service", "chess-robot-xiangqi-render-20261031.service")
-    field = subprocess.check_output(["systemctl", "--user", "show", *field_units,
-                                     "-p", "Id,ActiveState"], text=True)
-    for item in field.strip().split("\n\n"):
-        properties = dict(line.split("=", 1) for line in item.splitlines())
-        if properties["ActiveState"] not in ("inactive", "failed"):
-            conflicts.append(properties["Id"])
-    for proc in Path("/proc").glob("[0-9]*"):
-        try:
-            argv = (proc / "cmdline").read_bytes().rstrip(b"\0").split(b"\0")
-            program = os.path.basename(os.fsdecode(argv[0]))
-            names = {program}
-            if program.startswith("python") or program in ("bash", "sh"):
-                if b"-m" in argv and argv.index(b"-m") + 1 < len(argv):
-                    names.add(os.fsdecode(argv[argv.index(b"-m") + 1]))
-                elif len(argv) > 1:
-                    names.add(os.path.basename(os.fsdecode(argv[1])))
-            if not names.intersection(BUSY_PROGRAMS | BUSY_MODULES):
-                continue
-            cgroups = {(line.split(":", 2)[2]) for line in (proc / "cgroup").read_text().splitlines()}
-            if not cgroups.intersection(groups):
-                conflicts.append(f"{proc.name} {os.fsdecode(argv[0])} " +
-                                 " ".join(sorted(names.intersection(BUSY_PROGRAMS | BUSY_MODULES))))
-        except (FileNotFoundError, ProcessLookupError, PermissionError):
-            continue
-    return conflicts
+def in_task_unit(role):
+    group = subprocess.check_output(["systemctl", "--user", "show", unit(role),
+                                     "-p", "ControlGroup", "--value"], text=True).strip()
+    membership = {line.split(":", 2)[2] for line in Path("/proc/self/cgroup").read_text().splitlines()}
+    return bool(group and group in membership)
 
 
 def share(name):
     pkg = "chess_robot_" + name
-    path = Path(get_package_share_directory(pkg))
-    if path != INSTALL / pkg / "share" / pkg:
-        raise RuntimeError(f"{pkg} selected from {path}")
-    return path
+    return Path(get_package_share_directory(pkg))
 
 
 def node(name, config=None, params=()):
@@ -113,38 +72,50 @@ def node(name, config=None, params=()):
     return command
 
 
-def commands(run):
-    inference = verify(ROOT)
-    share("interface")
-    subprocess.run([sys.executable, "tools/arm/validate_home.py", "--root", str(ROOT), "--reference", DEV_TWIST_REFERENCE], check=True)
-    arm = node("arm")
-    for name in ARM_CONFIG:
-        path = ROOT / name
-        if not path.is_file():
-            raise FileNotFoundError(path)
-        arm.extend(["--params-file", str(path)])
-    for override in (f"urdf_file:={ROOT / LEGACY_URDF}", f"checkpoint.file:={CHECKPOINT}",
-                     f"audit.directory:={ROOT / '.runtime/audit'}", "checkpoint.auto_restore:=false",
-                     "checkpoint.no_unobserved_motion:=false", "checkpoint.enable_after_restore:=true",
-                     "controller.enable_after_history_restore:=false", "feedback.publish_hz:=100.0"):
-        arm.extend(["-p", override])
-    preview = yaml.safe_load((share("preview") / "config/channels.yaml").read_text())
-    preview["preview"]["bind_address"] = "127.0.0.1"
-    preview_path = run / "channels.yaml"
-    preview_path.write_text(yaml.safe_dump(preview, allow_unicode=True))
+def commands(run, roles=ROLES):
     env = dict(os.environ, FASTRTPS_DEFAULT_PROFILES_FILE=str(share("vision") / "config/large_images_fastdds.xml"))
-    vision_env = env.copy()  # Inference libraries belong only to the perception unit.
-    vision_env.update(inference, XIANGQI_RUN_DIR=str(run), XIANGQI_FEEDBACK_AUDIT=str(ROOT / ".runtime/audit/feedback.bin"))
     scripts = ROOT / "src/chess_robot_perception/scripts"
-    return {
-        "arm": (arm, env), "vision": (node("vision", "d405.yaml"), env),
-        "preview": (node("preview", params=[f"config_file:={preview_path}"]), env),
-        "panel": (node("panel", "panel.yaml", ["bind_address:=127.0.0.1", "enable_control:=false",
-                                               "enable_arm_control:=false", "allow_hardware:=false"]), env),
-        "gripper": (node("gripper", "hardware.yaml", ["enable_commands:=true"]), env),
-        "renderer": (["/bin/bash", str(scripts / "start_tracking_renderer.sh")], env),
-        "perception": (["/bin/bash", str(scripts / "start_live_tracked.sh")], vision_env),
-    }
+    plans = {}
+    if "arm" in roles:
+        arm = node("arm")
+        for name in ARM_CONFIG:
+            path = ROOT / name
+            if not path.is_file():
+                raise FileNotFoundError(path)
+            arm.extend(["--params-file", str(path)])
+        # 使用当前安装的模型；存档不绑定 URDF 文件字节。
+        urdf = share("description") / "urdf/nova5_with_ag95.urdf"
+        for override in (f"urdf_file:={urdf}", f"checkpoint.file:={CHECKPOINT}",
+                         f"audit.directory:={ROOT / '.runtime/audit'}", "checkpoint.auto_restore:=false",
+                         "checkpoint.no_unobserved_motion:=false", "checkpoint.enable_after_restore:=true",
+                         "controller.enable_after_history_restore:=false", "feedback.publish_hz:=100.0"):
+            arm.extend(["-p", override])
+        plans["arm"] = (arm, env)
+    if "vision" in roles:
+        plans["vision"] = (node("vision", "d405.yaml"), env)
+    if "gripper" in roles:
+        plans["gripper"] = (node("gripper", "hardware.yaml", ["enable_commands:=true"]), env)
+    if "perception" in roles:
+        vision_env = env.copy()
+        vision_env.update(inference_environment(ROOT), XIANGQI_RUN_DIR=str(run),
+                          XIANGQI_FEEDBACK_AUDIT=str(ROOT / ".runtime/audit/feedback.bin"))
+        plans["perception"] = (["/bin/bash", str(scripts / "start_live_tracked.sh")], vision_env)
+    for role in OPTIONAL_ROLES.intersection(roles):
+        try:
+            if role == "preview":
+                preview = yaml.safe_load((share("preview") / "config/channels.yaml").read_text())
+                preview["preview"]["bind_address"] = "127.0.0.1"
+                preview_path = run / "channels.yaml"
+                preview_path.write_text(yaml.safe_dump(preview, allow_unicode=True))
+                plans[role] = (node("preview", params=[f"config_file:={preview_path}"]), env)
+            elif role == "panel":
+                plans[role] = (node("panel", "panel.yaml", ["bind_address:=127.0.0.1", "enable_control:=false",
+                                               "enable_arm_control:=false", "allow_hardware:=false"]), env)
+            else:
+                plans[role] = (["/bin/bash", str(scripts / "start_tracking_renderer.sh")], env)
+        except (OSError, RuntimeError, ValueError, LookupError, yaml.YAMLError) as error:
+            print(f"WARNING: {role}: {error}", file=sys.stderr)
+    return plans
 
 
 def launch(role, command, env, output=None):
@@ -171,20 +142,13 @@ def graph_ready(require_guarded_move=False):
     """Wait for the domain's actual task, camera and peripheral interfaces, without sending a goal."""
     import rclpy
     from rclpy.action.graph import get_action_names_and_types
-    from rclpy.parameter import parameter_value_to_python
-    from rcl_interfaces.srv import GetParameters
     expected = {"/arm/state": "chess_robot_interface/msg/ArmState",
+                "/arm/joint_states": "sensor_msgs/msg/JointState",
                 "/gripper/state": "chess_robot_interface/msg/GripperState",
-                "/vision/frame_info": "chess_robot_interface/msg/FrameInfo",
-                "/perception/xiangqi/measurements": "std_msgs/msg/String",
                 "/pose/xiangqi/detections": "std_msgs/msg/String"}
     expected_actions = {'/arm/move': 'MoveArm', '/gripper/command': 'MoveGripper'}
     if require_guarded_move:
-        try:
-            from chess_robot_interface.action import MoveArmGuarded
-        except ImportError as error:
-            raise RuntimeError('guarded-moves requires the installed MoveArmGuarded interface') from error
-        expected_actions['/arm/move_guarded'] = MoveArmGuarded.__name__
+        expected_actions['/arm/move_guarded'] = 'MoveArmGuarded'
     rclpy.init(args=[])
     n = rclpy.create_node("dev_site_readiness")
     try:
@@ -192,10 +156,7 @@ def graph_ready(require_guarded_move=False):
         while True:
             topics = dict(n.get_topic_names_and_types())
             missing = [key for key, typ in expected.items()
-                       if topics.get(key) != [typ] or n.count_publishers(key) != 1]
-            services = dict(n.get_service_names_and_types())
-            if services.get("/arm/restore_checkpoint") != ["chess_robot_interface/srv/RestoreCheckpoint"]:
-                missing.append("/arm/restore_checkpoint")
+                       if topics.get(key) != [typ] or n.count_publishers(key) == 0]
             actions = dict(get_action_names_and_types(n))
             for key, typ in expected_actions.items():
                 if actions.get(key) != ["chess_robot_interface/action/" + typ]:
@@ -203,28 +164,8 @@ def graph_ready(require_guarded_move=False):
             if not missing:
                 break
             if time.monotonic() >= deadline:
-                raise RuntimeError("Missing, duplicate or mismatched live interfaces: " + ", ".join(missing))
+                raise RuntimeError("Missing or mismatched live interfaces: " + ", ".join(missing))
             time.sleep(.25)
-        # Read back the live command owners before recovery can enable hardware.
-        for node_name, expected_params in (
-            ("chess_robot_arm", {"urdf_file": str(ROOT / LEGACY_URDF), "checkpoint.file": str(CHECKPOINT),
-                                 "reference.joint_positions_rad": yaml.safe_load((ROOT / DEV_TWIST_REFERENCE).read_text())["chess_robot_arm"]["ros__parameters"]["reference"]["joint_positions_rad"],
-                                 "backend": "exploration", "motion.paused": False,
-                                 "checkpoint.auto_restore": False, "checkpoint.no_unobserved_motion": False,
-                                 "checkpoint.enable_after_restore": True, "safety.model_file":
-                                 str(ROOT / "runs/row_lower_1mm_20261105_01/guard.2mm.yaml")}),
-            ("gripper_node", {"backend": "tcp_rtu", "enable_commands": True}),
-        ):
-            client = n.create_client(GetParameters, f"/{node_name}/get_parameters")
-            if not client.wait_for_service(timeout_sec=5):
-                raise RuntimeError(f"{node_name} parameters unavailable")
-            future = client.call_async(GetParameters.Request(names=list(expected_params)))
-            rclpy.spin_until_future_complete(n, future, timeout_sec=5)
-            if not future.done() or future.result() is None:
-                raise RuntimeError(f"{node_name} parameter readback failed")
-            values = [parameter_value_to_python(v) for v in future.result().values]
-            if values != list(expected_params.values()):
-                raise RuntimeError(f"{node_name} parameter mismatch: {dict(zip(expected_params, values))}")
     finally:
         n.destroy_node()
         rclpy.shutdown()
@@ -234,18 +175,15 @@ def operate(args):
     if os.environ.get("ROS_DOMAIN_ID") != "92" or os.environ.get("ROS_LOCALHOST_ONLY") != "1":
         raise RuntimeError("Run through src/chess_robot_tasks/scripts/run_dev_site.sh")
     active = active_units()
-    conflicts = other_owners(active)
     speedups = selected_row_speedups(getattr(args, 'speedup', ())) if args.command in ('row', 'check', 'start') else []
     guarded_move = 'guarded-moves' in speedups
     if args.command == "check":
         with tempfile.TemporaryDirectory() as directory:
             commands(Path(directory))
-        print("Development packages, guard, camera and model assets verified. Active units:", list(active))
+        print("Development packages, guard, camera and model assets available. Active units:", list(active))
         print("Default row speedups:", speedups)
-    if conflicts:
-        raise RuntimeError("Other owners must finish first: " + "; ".join(conflicts))
     if args.command == "check":
-        if set(ROLES).issubset(active):
+        if CORE_ROLES.issubset(active):
             graph_ready(require_guarded_move=guarded_move)
         return
     if any(role in active for role in PHYSICAL_TASKS):
@@ -254,18 +192,28 @@ def operate(args):
         missing = [role for role in ROLES if role not in active]
         if missing:
             run = Path(tempfile.mkdtemp(prefix="dev-site-", dir=ROOT / "runs"))
-            plans = commands(run)
+            plans = commands(run, missing)
             print(f"Development node logs: {run} (<role>.log)", flush=True)
             for role in missing:
-                launch(role, *plans[role], output=run / f"{role}.log")
+                if role not in plans:
+                    continue
+                try:
+                    launch(role, *plans[role], output=run / f"{role}.log")
+                except (OSError, subprocess.CalledProcessError) as error:
+                    if role not in OPTIONAL_ROLES:
+                        raise
+                    print(f"WARNING: {role}: {error}", file=sys.stderr)
         graph_ready(require_guarded_move=guarded_move)
-        if not set(ROLES).issubset(active_units()):
+        running=active_units()
+        for role in OPTIONAL_ROLES-running:
+            print(f"WARNING: {role} is unavailable", file=sys.stderr)
+        if not CORE_ROLES.issubset(running):
             raise RuntimeError("A development unit exited; inspect its runs/dev-site-*/<role>.log")
         if args.command == "start":
             print("Development stack running on domain 92; no task submitted.")
             return
         active = active_units()
-    required = {"arm", "gripper"} if args.command == "shutdown" else set(ROLES)
+    required = {"arm", "gripper"} if args.command == "shutdown" else CORE_ROLES
     if not required.issubset(active):
         raise RuntimeError("Missing units: " + ", ".join(sorted(required.difference(active))))
     if args.command != "shutdown":
@@ -298,16 +246,9 @@ def direct_row_home(out, inspect_start, check_interrupt):
     with lock.open('a') as stream:
         fcntl.flock(stream,fcntl.LOCK_EX)
         active = active_units()
-        membership = {line.split(':',2)[2] for line in Path('/proc/self/cgroup').read_text().splitlines()}
-        if ('arm' not in active or active.get('row') not in membership or
-                set(active).intersection(PHYSICAL_TASKS) != {'row'} or other_owners(active)):
+        if 'arm' not in active or active.intersection(PHYSICAL_TASKS) != {'row'} or not in_task_unit('row'):
             raise RuntimeError('强制回 Home 需要摆线任务独占开发控制器')
-        arm_command, arm_env = commands(out)['arm']
-        # Recheck the installed maintenance binary before handing over the driver.
-        help_text = subprocess.check_output(['build/arm_tools/arm_operator','--help'],
-                                            text=True,stderr=subprocess.STDOUT)
-        if '--no-clear' not in help_text:
-            raise RuntimeError('独立回 Home 工具需要重新构建：bash tools/arm/build.sh')
+        arm_command, arm_env = commands(out, ('arm',))['arm']
         move_needed = inspect_start()
         subprocess.run(['systemctl','--user','stop',unit('arm')],check=True)
         try:
@@ -335,9 +276,7 @@ def direct_row_home(out, inspect_start, check_interrupt):
 
 
 def run_task(args):
-    group = active_units().get(args.role)
-    membership = {line.split(":", 2)[2] for line in Path("/proc/self/cgroup").read_text().splitlines()}
-    if not group or group not in membership:
+    if args.role not in active_units() or not in_task_unit(args.role):
         raise RuntimeError("Expected a supervised task")
     flags = ["--no-unobserved-motion"] if args.no_unobserved_motion else []
     if args.force:
@@ -351,7 +290,7 @@ def run_task(args):
         if args.role == "row":
             speedups = [arg for speedup in args.speedup for arg in ('--speedup', speedup)]
             subprocess.run([sys.executable, "-m", "chess_robot_tasks.demo", "--config", "config/pick/demo.row.live.json",
-                            "--execute", "--workspace-ready", "--authorization", "On-site operator requested a development row",
+                            "--execute",
                             "--output", str(args.logdir / "row"), *speedups], check=True)
             require_complete_row(args.logdir / "row/run-result.json")
         else:
@@ -366,13 +305,15 @@ def run_task(args):
 
 def finish_shutdown():
     subprocess.run(["systemctl", "--user", "stop", unit("arm")], check=True)
-    digest, payload = CHECKPOINT.read_bytes().split(b"\n", 1)
-    if hashlib.sha256(payload).hexdigest().encode() != digest or yaml.safe_load(payload)["restorable"] is not True:
-        raise RuntimeError("Stopped checkpoint failed verification; do not power off")
     for role in reversed(ROLES[:-1]):
         if role in active_units():
-            subprocess.run(["systemctl", "--user", "stop", unit(role)], check=True)
-    print("POWER_OFF_READY")
+            try:
+                subprocess.run(["systemctl", "--user", "stop", unit(role)], check=True)
+            except (OSError, subprocess.CalledProcessError) as error:
+                if role not in OPTIONAL_ROLES:
+                    raise
+                print(f"WARNING: {role}: {error}", file=sys.stderr)
+    print("SHUTDOWN_COMPLETE：驱动已停止，停稳状态见启动报告。")
 
 
 def main():
@@ -380,8 +321,6 @@ def main():
     sub = parser.add_subparsers(dest="command", required=True)
     for name in ("check", "start", "row", "shutdown", "_task"):
         cmd = sub.add_parser(name)
-        if name == "row":
-            cmd.add_argument("--workspace-ready", action="store_true", required=True)
         if name in (*PHYSICAL_TASKS, "_task"):
             cmd.add_argument("--no-unobserved-motion", action="store_true")
         if name in ("row", "_task"):

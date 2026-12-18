@@ -83,7 +83,7 @@ bash tools/arm/arm_capture_home.sh
 连续采集默认 3 秒、至少 100 个唯一反馈帧，要求 mode=4/5、低速、无反馈中断且关节漂移
 不超限。位置取逐轴中位数，保存反馈 CSV、候选 YAML 和来源 JSON，输出目录在 `runs`。
 采集不发送任何控制器写入指令。根 `config/arm/home.yaml` 为节点的正式日常目标源，来源 JSON 和原始采样随目标维护，历史基准由 `config/arm/twist_reference.yaml` 保存。
-当前维护工具的 --apply、validate_home.py 及依赖该验证器的启动器要求包内旧镜像和 taught 字段，须适配根配置后才能应用或检查当前正式目标。候选采集仍提供关节读数与来源资料。
+`--apply` 将候选 YAML 原子替换到根 Home，采集目录同时保留旧 Home 备份和采集来源；历史基准文件保持原值。直接 Home 操作检查关节顺序、有限值与配置范围。
 普通安装目录 launch 加载构建时安装的 Home，因此正式目标变更后需重新安装配置。完整流程见[日常操作](arm-quickstart.md)。
 
 采集工具虽不发送写命令，仍直接读取控制器反馈；维护前核对反馈连接所有权，避免与活跃实例争用。

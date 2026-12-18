@@ -2,7 +2,6 @@
   "schema": "xiangqi_pick_stack_config/v1",
   "scan_config": "config/scan/scan.site.json",
   "home_config": "config/arm/home.yaml",
-  "commissioning_review_file": null,
   "confirmation_timeout_s": 300.0,
   "observation_timeout_s": 6.0,
   "home_joint_tolerance_rad": 0.0005,
@@ -89,7 +88,6 @@
     0.039
   ],
   "excluded_pick_positions_m": [],
-  "workspace_observation": null,
   "experimental_height_adjustment_m": -0.0013,
   "prior_validated_nominal_tcp_base_z_m": -0.005235731876821386,
   "prior_verified_placements": [],

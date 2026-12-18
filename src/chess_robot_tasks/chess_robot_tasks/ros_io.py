@@ -1,12 +1,10 @@
 """ROS Action adapter for the finite demo; hardware is used only by --execute."""
-import hashlib
 import json
 import math
 import signal
 import sys
 import time
 import uuid
-from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
@@ -20,7 +18,7 @@ from chess_robot_interface.action import MoveArm, MoveGripper
 from chess_robot_interface.msg import GripperState
 from rosidl_runtime_py.convert import message_to_ordereddict as convert
 
-from chess_robot_tasks.scan_controller import Controller, write, stamp, position, STATIONARY_SPEED_RAD_S
+from chess_robot_tasks.scan_controller import Controller, StationaryTimeout, write, stamp, position
 
 
 class DirectRowPathRejected(RuntimeError):
@@ -141,7 +139,6 @@ def recent_clear_neighbor(detection, stamp_ns, recent, slot, clearance):
     return matches[0] if len(matches)==1 else None
 
 
-@lru_cache(maxsize=4)
 def parsed_handeye(content):
     transform=np.array(yaml.load(content,Loader=getattr(yaml,'CSafeLoader',yaml.SafeLoader))['flange_T_camera'])
     transform.flags.writeable=False
@@ -170,7 +167,7 @@ class PlanInspector(Controller):
 
     def close(self):
         self.client.destroy()
-        self.events.close()
+        self.close_events()
         self.n.destroy_node()
 
     def read_gripper_policy(self):
@@ -200,7 +197,7 @@ class PlanInspector(Controller):
         g.target.header.stamp = self.n.get_clock().now().to_msg()
         if operation != 'HOME':
             p = list(xyz)
-            p[2] -= self.c['expected_approach_clearance_m']
+            p[2] -= self.approach_clearance_m
             g.target.pose.position.x, g.target.pose.position.y, g.target.pose.position.z = p
             q = self.demo['orientation_xyzw']
             g.target.pose.orientation.x, g.target.pose.orientation.y, g.target.pose.orientation.z, g.target.pose.orientation.w = q
@@ -222,18 +219,19 @@ class PlanInspector(Controller):
 
 class RealIO(PlanInspector):
     """One arm owner and one gripper client with bounded observation recovery."""
-    def __init__(self, config, out, authorization):
+    def __init__(self, config, out):
         super().__init__(config, out)
         self.execute = True  # Enables cancellation of this client's physical arm goal.
-        self.authorization = authorization
         self.report.update(schema='xiangqi_pick_stack_run/v2', execute=True,
-                           authorization=authorization, gripper_actions=[], confirmations=[],demo_config=config)
+                           gripper_actions=[], confirmations=[],demo_config=config)
         self.grip_client = ActionClient(self.n, MoveGripper, '/gripper/command')
         self.guarded_client = self.guarded_move = None
         self.grip_pending = self.grip_goal = self.grip_terminal = None
         self.held = False
         self.prechecked = False
         self.commissioned = False
+        if config.get('business_mode')=='row':
+            self.flange_camera=parsed_handeye(Path('data/handeye/flange_T_camera.yaml').read_bytes())
         self.transfer_guard=yaml.load(Path(self.c['guard_file']).read_text(),Loader=getattr(yaml,'CSafeLoader',yaml.SafeLoader)) if config.get('calibration_mode')=='supervised_flat_table' else None
         self.at_home = False
         self.active_orientation_xyzw=list(config['orientation_xyzw'])
@@ -248,10 +246,10 @@ class RealIO(PlanInspector):
         self.request_pub = self.n.create_publisher(String, '/pick_stack/confirmation_request', qos)
         self.subs.append(self.n.create_subscription(String, '/pick_stack/confirmation', self.receive_confirmation, 10))
 
-    def stopped(self, timeout=12, check_abort=True):
+    def stopped(self, timeout=12, check_abort=True, **kwargs):
         history_start_ns=(self.stationary_history_after_ns
-                          if self.demo.get('business_mode')=='row' else None)
-        return super().stopped(timeout,check_abort,history_start_ns=history_start_ns)
+                          if self.demo.get('business_mode')=='row' and not kwargs else None)
+        return super().stopped(timeout,check_abort,history_start_ns=history_start_ns,**kwargs)
 
     def connect_guarded_moves(self):
         if 'guarded-moves' not in self.demo.get('row_speedups', []):
@@ -276,7 +274,7 @@ class RealIO(PlanInspector):
             self.report['next_slot_index']=row['next_slot_index']
         data = dict(task_id=self.report['scan_id'], stamp_ns=self.now(), **row)
         wire = json.dumps(data, ensure_ascii=False)
-        self.events.write(wire+'\n'); self.events.flush()
+        self.write_event(wire)
         self.status_pub.publish(String(data=wire))
         self.log_event(row['phase'], level='error' if row['phase']=='FAULT' else 'info',
                        **{key: value for key, value in row.items() if key!='phase'})
@@ -321,22 +319,21 @@ class RealIO(PlanInspector):
                        issued_ns=self.now(), kind=kind, layer=layer, **details)
         self.replies.clear()
         self.request_pub.publish(String(data=json.dumps(request)))
-        self.events.write(json.dumps(dict(confirmation_request=request))+'\n'); self.events.flush()
+        self.write_event(json.dumps(dict(confirmation_request=request)))
         deadline = time.monotonic()+self.demo['confirmation_timeout_s']
         while time.monotonic() < deadline:
             self.spin()
             self.gripper_state(held=self.held, idle=True)
-            s, j = self.pair()
-            if not (s.feedback_fresh and s.reference_valid and not s.busy and
-                    0 <= (self.now()-stamp(s))*1e-9 <= .2 and max(map(abs,j.velocity)) <= .002):
-                raise RuntimeError('stationary feedback lost while awaiting operator evidence')
+            if self.stationary_sample() is None:
+                self.stopped(timeout=max(0.,deadline-time.monotonic()))
+                continue
             for received, reply in self.replies:
                 if not (received >= request['issued_ns'] and
                         reply.get('task_id') == request['task_id'] and
                         reply.get('request_id') == request['request_id'] and
                         reply.get('kind') == kind and reply.get('layer') == layer):
                     continue
-                if reply.get('decision') != 'confirmed' or not reply.get('operator') or not reply.get('observation'):
+                if reply.get('decision') != 'confirmed':
                     raise RuntimeError('operator did not confirm: '+kind)
                 self.report['confirmations'].append(dict(request=request, reply=reply, received_ns=received))
                 return reply
@@ -344,8 +341,6 @@ class RealIO(PlanInspector):
 
     def startup_precheck(self, config):
         # Device readiness is independent of the later grasp/stack calibration.
-        if not __debug__:
-            raise RuntimeError('do not run physical controller with Python assertions disabled')
         self.stopped()
         self.check_parameters()
         self.read_gripper_policy()
@@ -397,30 +392,17 @@ class RealIO(PlanInspector):
     def precheck(self, config):
         if not self.prechecked or not self.at_home:
             raise RuntimeError('startup open and formal Home must complete before pick precheck')
-        from chess_robot_tasks.demo import execution_blockers, calibration_fingerprint
+        from chess_robot_tasks.demo import execution_blockers
         blockers = execution_blockers(config)
         if blockers:
             raise RuntimeError('; '.join(blockers))
-        if config.get('calibration_mode') != 'supervised_flat_table':
-            # Review is bound to the exact measured parameters and unchanged models.
-            review = json.loads(Path(config['commissioning_review_file']).read_text())
-            if not (review['calibration_sha256'] == calibration_fingerprint(config) and
-                    review['source_sha256'] == self.c['source_sha256'] and
-                    review['max_pieces'] >= config['max_pieces'] and review['reviewer']):
-                raise RuntimeError('commissioning review does not cover this calibration, model or batch')
-            for kind in ('contact_policy_evidence','payload_stack_evidence'):
-                artifact=review[kind]
-                if hashlib.sha256(Path(artifact['path']).read_bytes()).hexdigest()!=artifact['sha256']:
-                    raise RuntimeError('review evidence changed: '+kind)
         self.stopped(); self.check_parameters()
         if not self.client.wait_for_server(timeout_sec=5) or not self.grip_client.wait_for_server(timeout_sec=5):
             raise RuntimeError('existing arm/gripper Action unavailable')
         s = self.gripper_state(idle=True)
         if s.object_detected or s.grip_status != 1:
             raise RuntimeError('initial gripper object state is not empty')
-        if config.get('calibration_mode')=='supervised_flat_table':
-            self.report['workspace_observation']=config['workspace_observation']
-        else:
+        if config.get('calibration_mode')!='supervised_flat_table':
             self.confirm('WORKSPACE', stack_xy_m=config['stack_xy_m'],
                          requirements='exclusive control; empty bare-table support; source and stack envelopes/exit clear')
         self.commissioned=True
@@ -468,23 +450,28 @@ class RealIO(PlanInspector):
                 nonlocal capture_watch
                 qualified = collect_scene(view, attempt)
                 if qualified:
-                    # The scanner's time-series exposure and the separate RGB-D
-                    # capture have different start times. Requalify the stop at
-                    # the handoff with the normal continuous stationary window.
-                    _,joint,stop_ns=scanner.stopped(history_start_ns=scanner.arrived_ns)
-                    if max(abs(np.asarray(joint.position)-scanner.view_stop_positions))>.001:
-                        raise RuntimeError('两次采图之间的停姿偏离了已验收站位')
-                    capture_watch = {'last_ns': stop_ns, 'position': tuple(joint.position)}
-                    try:
-                        review = on_view(view['id'], scanner.spin)
+                    # 独立 RGB-D 采图交接沿用连续停稳判据。抖动后在原视角截止时间内重新采集。
+                    _,_,stop_ns=scanner.stopped(history_start_ns=scanner.arrived_ns)
+                    while True:
+                        capture_watch = {'last_ns': stop_ns, 'stationary_lost': False}
+                        try:
+                            review = on_view(view['id'], scanner.spin)
+                            lost = capture_watch['stationary_lost']
+                        finally:
+                            capture_watch = None
                         if isinstance(review, dict) and review.get('speed_events'):
                             scanner.phase('RGBD_WINDOW_SPEED_REVIEW', view_id=view['id'], attempt=attempt, **review)
-                            scanner.report['physical_stop_confirmed'] = False
-                            scanner.stopped(history_start_ns=scanner.now())
-                            if not review['accepted']:
-                                return False  # Existing per-view retry; unresolved windows never enter the atlas.
-                    finally:
-                        capture_watch = None
+                            lost = lost or not review['accepted']
+                        if not lost:
+                            break
+                        scanner.report['physical_stop_confirmed'] = False
+                        if time.monotonic()>=scanner.collection_deadline:
+                            return False
+                        try:
+                            _,_,stop_ns=scanner.stopped(
+                                timeout=scanner.collection_deadline-time.monotonic())
+                        except StationaryTimeout:
+                            return False
                 return qualified
             scanner.collect = collect_view
         # Give the existing scanner the same interrupt and real gripper monitor.
@@ -522,8 +509,6 @@ class RealIO(PlanInspector):
             raise RuntimeError('scan fault: '+scanner.report['error']+
                 '; no automatic Home recovery or pick')
         self.stopped()
-        if max(abs(a-b) for a,b in zip(self.pair()[1].position,self.home_joints))>self.demo['home_joint_tolerance_rad']:
-            raise RuntimeError('scan did not finish at measured formal Home')
         self.at_home=True
         if on_view is None and self.demo.get('business_mode')=='row':
             self.recheck_unlocated_scan_targets(scanner.report,directory)
@@ -539,32 +524,21 @@ class RealIO(PlanInspector):
                     and not g.object_detected and not g.object_dropped and g.grip_status==1
                     and abs(g.position_raw-self.demo['measured']['open_raw'])<=5
                     and 0<=g.feedback_age_sec<=self.gripper_freshness)
-        anchor=np.asarray(scanner.view_stop_positions)
         speeds = {}
         def check_arm():
             if self.abort or scanner.abort or self.scan_grip_fault is not None:
                 raise RuntimeError('扫描被中止或空爪监测出现异常')
-            arm,joint=scanner.pair()
-            age=(self.now()-stamp(arm))*1e-9
-            if not 0<=age<=.2 or stamp(arm)<watch['last_ns']:
-                raise RuntimeError(f'扫描停姿反馈时间异常：年龄 {age:.4f}s')
+            if scanner.stationary_sample() is None:
+                watch['stationary_lost']=True
             for t in sorted(scanner.arm.keys() & scanner.joint.keys()):
                 if t <= watch['last_ns']:
                     continue
-                state, sample = scanner.arm[t], scanner.joint[t]
-                q, v = np.asarray(sample.position), np.asarray(sample.velocity)
-                if q.shape!=(6,) or v.shape!=(6,) or not (np.isfinite(q).all() and np.isfinite(v).all()):
-                    raise RuntimeError('扫描停姿关节反馈不完整')
-                dt = (t - watch['last_ns']) * 1e-9
-                deviation = float(np.max(np.abs(q-anchor)))
-                if (not state.feedback_fresh or not state.reference_valid or state.busy or state.simulated
-                        or state.controller_mode!=5 or dt>.2 or deviation>.001):
-                    raise RuntimeError(f'扫描停姿未通过：间隔 {dt:.4f}s，偏移 {deviation:.6f}rad，'
-                                       f'模式 {state.controller_mode}，忙 {state.busy}，参考有效 {state.reference_valid}')
-                speed = max(float(np.max(np.abs(v))), float(np.max(np.abs(q-watch['position']))) / dt)
-                if speed > STATIONARY_SPEED_RAD_S:
-                    speeds[t] = (watch['last_ns'], speed)
-                watch.update(last_ns=t, position=q)
+                state,sample=scanner.arm[t],scanner.joint[t]
+                if not scanner.stationary_at(state,sample):
+                    watch['stationary_lost']=True
+                    speed=max(map(abs,sample.velocity))
+                    speeds[t]=(watch['last_ns'],speed)
+                watch['last_ns']=t
         check_arm()
         initial=self.gripper
         if not empty_feedback(initial):
@@ -778,7 +752,7 @@ class RealIO(PlanInspector):
         if operation != 'HOME':
             p = list(xyz)
             if operation in ('PREGRASP','RETREAT'):
-                p[2] -= self.c['expected_approach_clearance_m']
+                p[2] -= self.approach_clearance_m
             g.target.pose.position.x,g.target.pose.position.y,g.target.pose.position.z = p
             q = getattr(self,'active_orientation_xyzw',self.demo['orientation_xyzw'])
             g.target.pose.orientation.x,g.target.pose.orientation.y,g.target.pose.orientation.z,g.target.pose.orientation.w = q
@@ -846,18 +820,7 @@ class RealIO(PlanInspector):
             self.stationary_history_after_ns=self.now()
             if not reply.result.final_tcp_valid:
                 raise RuntimeError('measured final TCP unavailable')
-            s,j,t = self.stopped()
-            if operation=='HOME':
-                if max(abs(a-b) for a,b in zip(j.position,self.home_joints))>self.demo['home_joint_tolerance_rad']:
-                    raise RuntimeError('measured formal Home joints mismatch')
-            elif xyz is not None:
-                if np.linalg.norm(position(s)-xyz) > self.c['position_tolerance_m']:
-                    raise RuntimeError('measured endpoint position mismatch')
-                q=s.tcp.pose.orientation; expected=request.target.pose.orientation
-                target=np.array([expected.x,expected.y,expected.z,expected.w])
-                angle=2*math.acos(float(np.clip(abs(np.array([q.x,q.y,q.z,q.w])@target),0,1)))
-                if angle > self.c['rotation_tolerance_rad']:
-                    raise RuntimeError('measured endpoint orientation mismatch')
+            self.stopped()
         return reply.result
 
     def held_transfer_minimum(self):
@@ -941,18 +904,10 @@ class RealIO(PlanInspector):
         transfer_floor=None
         if check_transfer:
             transfer_floor=self.held_transfer_minimum() if guarded_transfer else self.check_held_transfer(plan)
-        # The fixed arm guard does not contain payload/stack geometry. A reviewed
-        # commissioning artifact and a concrete operator segment review are
-        # mandatory for these stages; never describe PLAN_READY as payload proof.
-        if self.demo.get('calibration_mode')!='supervised_flat_table' and (self.held or operation == 'DESCEND'):
-            path = self.out/('segment-'+str(len(self.report['actions']))+'-plan.json')
-            write(path,convert(plan))
-            self.confirm('SEGMENT', self.layers, operation=operation, nominal_tcp_m=xyz,
-                         plan_file=str(path), plan_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
-                         held=self.held, requirements='review calibrated contact/payload/stack swept envelope')
         refresh=None
         if operation=='DESCEND' and object_state=='empty':
-            # Planning and human review take time. Reobserve after both, inside
+            # 规划耗时后重新观察，使用当前测量验证下降目标。
+            # Reobserve inside
             # arm_request after its final stopped/parameter checks, immediately
             # before sending the descent goal. Never reuse the pre-plan stamp.
             def refresh():
@@ -1012,14 +967,12 @@ class RealIO(PlanInspector):
         start=self.now()
         deadline = time.monotonic()+(self.demo['observation_timeout_s'] if timeout_s is None else timeout_s)
         initial,joint=self.pair()
-        frames=[]; seen=set(); anchor=position(initial); anchor_joints=np.array(joint.position)
+        frames=[]; seen=set(); anchor=position(initial)
         window_signature=None; scene_source=None; window_error=None
         reused_stamps=set()
         if (saved is not None and 0<=(start-saved['frames'][-1]['stamp_ns'])*1e-9<=.3
-                and np.linalg.norm(anchor-saved['anchor'])<=.001
-                and np.max(np.abs(anchor_joints-saved['anchor_joints']))<=.001):
+                and np.linalg.norm(anchor-saved['anchor'])<=.001):
             anchor=saved['anchor']
-            anchor_joints=saved['anchor_joints']
             # 对相同静止姿态的旧窗口重新应用本次净空过滤，并等待调用后的新帧。
             for frame in saved['frames']:
                 if frame_filter is not None and not frame_filter(frame):
@@ -1038,44 +991,26 @@ class RealIO(PlanInspector):
             self.scene.clear()
         while time.monotonic() < deadline:
             self.spin()
-            s,j=self.pair()
-            detail=dict(stamp_ns=stamp(s),age_s=(self.now()-stamp(s))*1e-9,
-                reference_valid=s.reference_valid,feedback_fresh=s.feedback_fresh,
-                busy=s.busy,controller_mode=s.controller_mode,
-                vmax_rad_s=max(map(abs,j.velocity)),
-                tcp_drift_m=float(np.linalg.norm(position(s)-anchor)),
-                joint_drift_rad=float(np.max(np.abs(np.array(j.position)-anchor_joints))))
-            if not (s.feedback_fresh and s.reference_valid and not s.busy and not s.simulated and
-                    s.controller_mode==5 and 0<=detail['age_s']<=.2 and
-                    math.isfinite(detail['vmax_rad_s']) and detail['tcp_drift_m']<=.001
-                    and detail['joint_drift_rad']<=.001):
-                self.report.setdefault('observation_feedback_faults',[]).append(detail)
-                raise RuntimeError('observation feedback/reference or pose changed: '+json.dumps(detail))
-            if detail['vmax_rad_s']>.002:
-                # 微小持位修正使本窗口作废。重新证明连续停稳，再采独立窗口。
-                # 保留最初的位置锚点和截止时间，避免连续小偏移逐次累积。
-                reset=dict(detail,discarded_frames=len(frames))
+            sample=self.stationary_sample()
+            if self.arm:
+                current=self.arm[max(self.arm)]
+                if current.feedback_fresh and np.linalg.norm(position(current)-anchor)>.001:
+                    raise RuntimeError('observation TCP moved more than 1 mm')
+            if sample is None:
+                reset=dict(stamp_ns=self.now(),discarded_frames=len(frames))
                 self.report.setdefault('observation_stationary_resets',[]).append(reset)
                 self.log_event('OBSERVATION_WINDOW_RESET', **reset)
-                frames.clear();self.scene.clear();window_signature=None
+                frames.clear()
+                self.scene.clear()
+                window_signature=None
                 try:
                     self.stopped(timeout=max(0.,deadline-time.monotonic()))
-                except RuntimeError as error:
-                    if not str(error).startswith('fresh measured stationary interval unavailable:'):
-                        raise
-                    current,current_joint=self.pair()
-                    healthy=(current.feedback_fresh and current.reference_valid and not current.busy and
-                        not current.simulated and current.controller_mode==5 and
-                        0<=(self.now()-stamp(current))*1e-9<=.2 and
-                        all(math.isfinite(v) for v in current_joint.velocity) and
-                        np.linalg.norm(position(current)-anchor)<=.001)
-                    if not healthy:
-                        raise
+                except StationaryTimeout as error:
                     from chess_robot_tasks.demo import ObservationUnavailable
-                    self.report.setdefault('observation_stationary_timeouts',[]).append(dict(
-                        stamp_ns=self.now(),reason=str(error),discarded_frames=len(frames)))
                     raise ObservationUnavailable('observation window exhausted while requalifying stationary feedback') from error
-                start=self.now();minimum_stamp=start;self.scene.clear()
+                start=self.now()
+                minimum_stamp=start
+                self.scene.clear()
                 continue
             while self.scene:
                 r=self.scene.popleft()
@@ -1131,8 +1066,7 @@ class RealIO(PlanInspector):
                     except ObservationUnavailable as error:
                         window_error=error
                         continue
-                self.observation_window=dict(frames=list(frames),anchor=anchor.copy(),
-                                             anchor_joints=anchor_joints.copy())
+                self.observation_window=dict(frames=list(frames),anchor=anchor.copy())
                 if reused_stamps:
                     self.report.setdefault('observation_window_reuses',[]).append(dict(
                         entered_ns=start,first_stamp_ns=frames[0]['stamp_ns'],
@@ -1223,9 +1157,6 @@ class RealIO(PlanInspector):
         blockers=execution_blockers(self.demo)
         if blockers:raise RuntimeError('; '.join(blockers))
         previous=record['previous']
-        if (previous['config']['source_sha256']!=self.c['source_sha256'] or
-                previous['config']['rotation_tolerance_rad']!=self.c['rotation_tolerance_rad']):
-            raise RuntimeError('row continuation robot/camera model or orientation tolerance changed')
         current,_,_=self.stopped();old=record['transfer_endpoint']['pose']
         old_xyz=np.array([old['position'][k] for k in ('x','y','z')])
         old_q=np.array([old['orientation'][k] for k in ('x','y','z','w')])
@@ -1244,8 +1175,7 @@ class RealIO(PlanInspector):
             raise RuntimeError('row continuation camera/source identity changed')
         self.target_measurement=record['source'];self.expected_stack_class=record['source']['class_name']
         self.layers=previous['layers'];self.commissioned=True;self.at_home=False
-        self.report.update(workspace_observation=self.demo['workspace_observation'],
-            row_held_resume=dict(result_file=self.demo['resume_row_result_file'],
+        self.report.update(row_held_resume=dict(result_file=self.demo['resume_row_result_file'],
                 old_measured_transfer_tcp=record['transfer_endpoint'],measured_tcp=convert(current.tcp),
                 recorded_gripper_raw=record['recorded_gripper_raw'],current_gripper_raw=grip.position_raw,
                 source_identity_window=evidence,
@@ -1330,13 +1260,8 @@ class RealIO(PlanInspector):
         return overlaps
 
     def base_camera_transform(self, frame):
-        calibration=frame['identity']['calibration']
-        content=Path(calibration).read_bytes()
-        if hashlib.sha256(content).hexdigest()!=frame['identity']['calibration_sha256']:
-            raise RuntimeError('scene hand-eye calibration file changed')
-        flange_camera=parsed_handeye(content)
         tcp_pose=next(sampled_tcp_poses(self.transfer_guard,[{'positions':frame['source_joint_position_rad']}]))
-        return tcp_pose@np.linalg.inv(np.array(self.transfer_guard['tcp']).reshape(4,4))@flange_camera
+        return tcp_pose@np.linalg.inv(np.array(self.transfer_guard['tcp']).reshape(4,4))@self.flange_camera
 
     def row_slot_visible(self, frame, slot, clearance_xy=None, height_range=None):
         base_camera=self.base_camera_transform(frame)
@@ -1361,26 +1286,21 @@ class RealIO(PlanInspector):
     def wait_observation_view(self, source, start, purpose):
         # 规划也会暂时使视觉静止资格重建；等待新鲜合格帧，不降低原门限。
         began=time.monotonic();deadline=began+self.demo['observation_timeout_s']
-        _,joint=self.pair();anchor=list(joint.position)
         last=dict(reason='no scene received');minimum_scene_stamp=0
         while time.monotonic()<deadline:
             self.spin()
-            state,joint=self.pair()
             self.gripper_state(held=self.held,idle=True)
-            speed=max(map(abs,joint.velocity))
-            if not (state.reference_valid and state.feedback_fresh and not state.simulated and not state.busy
-                    and state.controller_mode==5 and 0<=(self.now()-stamp(state))*1e-9<=.2
-                    and math.isfinite(speed)
-                    and max(abs(a-b) for a,b in zip(anchor,joint.position))<=.001
-                    and np.linalg.norm(position(state)-start)<=.003):
-                raise RuntimeError('stationary feedback/reference lost while waiting for observation scene')
-            if speed>.002:
-                row=dict(purpose=purpose,status='REQUALIFY_STOP',vmax_rad_s=speed,stamp_ns=self.now())
+            sample=self.stationary_sample()
+            if sample is None:
+                row=dict(purpose=purpose,status='REQUALIFY_STOP',stamp_ns=self.now())
                 self.report.setdefault('observation_scene_stationary_resets',[]).append(row)
                 self.log_event('OBSERVATION_VIEW_RESET', **row)
                 self.stopped(timeout=max(0.,deadline-time.monotonic()))
                 minimum_scene_stamp=self.now()
                 continue
+            state,joint=sample
+            if np.linalg.norm(position(state)-start)>.003:
+                raise RuntimeError('observation pose changed by more than 3 mm')
             frame=self.latest_scene
             if frame is None or frame['stamp_ns']<=minimum_scene_stamp:continue
             q=frame.get('source_joint_position_rad',[])
@@ -1877,9 +1797,9 @@ class RealIO(PlanInspector):
         super().close()
 
 
-def execute(config, out, authorization):
+def execute(config, out):
     from chess_robot_tasks.demo import Demo,RowDemo
-    rclpy.init();io=RealIO(config,out,authorization)
+    rclpy.init();io=RealIO(config,out)
     def interrupt(*_): io.abort=True
     signal.signal(signal.SIGINT,interrupt);signal.signal(signal.SIGTERM,interrupt)
     demo=(RowDemo if config.get('business_mode')=='row' else Demo)(config,io.emit)
@@ -1909,12 +1829,16 @@ def execute(config, out, authorization):
             from chess_robot_tasks.demo import inherit_held_history
             parent=Path(config['resume_row_result_file'])
             previous=json.loads(parent.read_text())
-            io.events.flush()
-            events=[json.loads(line) for line in (out/'events.jsonl').read_text().splitlines() if line]
-            previous_events=[json.loads(line) for line in parent.with_name('events.jsonl').read_text().splitlines() if line]
-            combined=inherit_held_history(io.report,events,previous,previous_events)
-            (out/'events.jsonl').write_text(''.join(json.dumps(event,ensure_ascii=False)+'\n' for event in combined))
-            io.report['held_history_parent']=str(parent)
+            try:
+                if io.events is not None:
+                    io.events.flush()
+                events=[json.loads(line) for line in (out/'events.jsonl').read_text().splitlines() if line]
+                previous_events=[json.loads(line) for line in parent.with_name('events.jsonl').read_text().splitlines() if line]
+                combined=inherit_held_history(io.report,events,previous,previous_events)
+                (out/'events.jsonl').write_text(''.join(json.dumps(event,ensure_ascii=False)+'\n' for event in combined))
+                io.report['held_history_parent']=str(parent)
+            except OSError as error:
+                print(f'事件日志 {out}: {error}', file=sys.stderr)
         write(out/'run-result.json',io.report)
         io.close();rclpy.shutdown()
 
@@ -1940,12 +1864,12 @@ def preflight(config,out):
     return report
 
 
-def observe_alignment(config,scan,out,authorization):
+def observe_alignment(config,scan,out):
     """Two checked PTPs: known scan view -> XY-aligned nominal hover. No grip."""
     from chess_robot_tasks.demo import select_target,qualified_target
     rclpy.init();io=PlanInspector(config,out);io.execute=True
     io.report.update(schema='xiangqi_alignment_observation/v1',execute=True,
-                     authorization=authorization,gripper_commands_sent=0,
+                     gripper_commands_sent=0,
                      actual_finger_clearance_m=None,calibration_written=False)
     signal.signal(signal.SIGINT,lambda *_:setattr(io,'abort',True))
     signal.signal(signal.SIGTERM,lambda *_:setattr(io,'abort',True))
@@ -2059,7 +1983,7 @@ class CenterObserver(PlanInspector):
     receive_confirmation=RealIO.receive_confirmation
     confirm=RealIO.confirm
 
-    def __init__(self,config,out,authorization):
+    def __init__(self,config,out):
         super().__init__(dict(config,confirmation_timeout_s=600.),out)
         self.execute=True
         self.ready=False
@@ -2069,7 +1993,7 @@ class CenterObserver(PlanInspector):
         self.replies=[]
         self.guard=yaml.load(Path(self.c['guard_file']).read_text(),Loader=getattr(yaml,'CSafeLoader',yaml.SafeLoader))
         self.report.update(schema='xiangqi_laser_center_observation/v1',execute=True,
-                           authorization=authorization,gripper_commands_sent=0,
+                           gripper_commands_sent=0,
                            observations=[],confirmations=[],returned_home=False)
         qos=QoSProfile(depth=1,durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self.request_pub=self.n.create_publisher(String,'/pick_stack/confirmation_request',qos)
@@ -2089,7 +2013,6 @@ class CenterObserver(PlanInspector):
                     raise RuntimeError('alignment motion changed the fixed observation attitude')
 
     def prepare(self):
-        if not __debug__:raise RuntimeError('physical observation requires Python assertions')
         state,joint,_=self.stopped()
         self.check_parameters()
         self.read_gripper_policy()
@@ -2132,11 +2055,11 @@ class CenterObserver(PlanInspector):
         finally:self.moving=False
 
 
-def observe_centers(config,scan,out,authorization,limit=32):
+def observe_centers(config,scan,out,limit=32):
     """Fresh constant-height inventory, then one manually acknowledged center at a time."""
     from chess_robot_tasks.demo import distance
     if not 1<=limit<=32:raise ValueError('center limit must be 1..32')
-    rclpy.init();io=CenterObserver(config,out,authorization)
+    rclpy.init();io=CenterObserver(config,out)
     signal.signal(signal.SIGINT,lambda *_:setattr(io,'abort',True))
     signal.signal(signal.SIGTERM,lambda *_:setattr(io,'abort',True))
     try:

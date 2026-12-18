@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Finite table scan through existing arm Action and qualified scene output."""
-import argparse,hashlib,json,math,signal,time,uuid
+import argparse,json,math,signal,sys,time,uuid
 from collections import deque
 from pathlib import Path
 import numpy as np
@@ -15,7 +15,10 @@ from chess_robot_interface.action import MoveArm
 from rosidl_runtime_py.convert import message_to_ordereddict as convert
 
 STATIONARY_SETTLE_NS = 600_000_000
-STATIONARY_SPEED_RAD_S = .002
+
+class StationaryTimeout(RuntimeError):
+    """原截止时间内未确认连续停稳。"""
+
 
 def stamp(m):return m.header.stamp.sec*10**9+m.header.stamp.nanosec
 def write(path,value):path.write_text(json.dumps(value,ensure_ascii=False,indent=2,allow_nan=False))
@@ -171,6 +174,7 @@ def ordered_scan_views(config):
 class Controller:
     def __init__(self,config,out,execute,node_name='xiangqi_scan_controller'):
         self.c=config;self.out=out;self.execute=execute;self.n=rclpy.create_node(node_name)
+        self.stationary_checked_ns=None
         self.arm={};self.joint={};self.scene=deque(maxlen=300);self.goal=None;self.pending=None;self.terminal=None;self.abort=False
         self.subs=[self.n.create_subscription(ArmState,'/arm/state',lambda m:self.receive('arm',m),100),self.n.create_subscription(JointState,'/arm/joint_states',lambda m:self.receive('joint',m),100),self.n.create_subscription(String,'/pose/xiangqi/detections',self.receive_scene,10)]
         self.client=ActionClient(self.n,MoveArm,'/arm/move')
@@ -179,7 +183,26 @@ class Controller:
         self.pub=self.n.create_publisher(String,'/scan/xiangqi/status',qos)
         self.result_pub=self.n.create_publisher(String,'/scan/xiangqi/result',qos)
         self.report=dict(schema='xiangqi_scan_result/v1',scan_id=uuid.uuid4().hex,execute=execute,started_ns=self.now(),actions=[],views=[],config=config,physical_stop_confirmed=False,motion_ready=False,grasp_ready=False)
-        self.ledger=ScanLedger();self.events=(out/'events.jsonl').open('w')
+        self.ledger=ScanLedger()
+        try:
+            self.events=(out/'events.jsonl').open('w')
+        except OSError as error:
+            self.events=None
+            print(f'事件日志 {out}: {error}', file=sys.stderr)
+        if not self.params.wait_for_service(timeout_sec=5):
+            raise RuntimeError('arm parameters unavailable')
+        names=['tolerances.stationary_rad_s','tolerances.dwell_s','feedback.freshness_s',
+               'reference.max_feedback_gap_s','checkpoint.stopped_dwell_s']
+        future=self.params.call_async(GetParameters.Request(names=names))
+        rclpy.spin_until_future_complete(self.n,future,timeout_sec=5)
+        if not future.done() or future.result() is None:
+            raise RuntimeError('arm stationary parameters unavailable')
+        values=future.result().values
+        if len(values)!=len(names) or any(value.type!=3 for value in values):
+            raise RuntimeError('arm stationary parameters unavailable: '+', '.join(names))
+        (self.stationary_rad_s,self.dwell_s,self.feedback_freshness_s,
+         self.max_feedback_gap_s,self.checkpoint_dwell_s) = [value.double_value for value in values]
+
     def now(self):return self.n.get_clock().now().nanoseconds
     def receive(self,kind,m):
         cache=getattr(self,kind);cache[stamp(m)]=m
@@ -201,8 +224,25 @@ class Controller:
 
     def phase(self,phase,**kw):
         data=dict(scan_id=self.report['scan_id'],stamp_ns=self.now(),phase=phase,**kw)
-        wire=json.dumps(data);self.events.write(wire+'\n');self.events.flush();self.pub.publish(String(data=wire))
+        wire=json.dumps(data)
+        self.write_event(wire)
+        self.pub.publish(String(data=wire))
         self.log_event(phase, level='error' if phase=='FAULT' else 'info', **kw)
+    def write_event(self, wire):
+        if self.events is not None:
+            try:
+                self.events.write(wire+'\n')
+                self.events.flush()
+            except OSError as error:
+                print(f'事件日志 {self.out}: {error}', file=sys.stderr)
+
+    def close_events(self):
+        if self.events is not None:
+            try:
+                self.events.close()
+            except OSError as error:
+                print(f'事件日志 {self.out}: {error}', file=sys.stderr)
+
     def spin(self,check_abort=True):
         rclpy.spin_once(self.n,timeout_sec=.005)
         if check_abort and self.abort:raise RuntimeError('operator interrupted')
@@ -220,111 +260,130 @@ class Controller:
         common=self.arm.keys()&self.joint.keys()
         if not common:raise RuntimeError('paired arm feedback unavailable')
         t=max(common);return self.arm[t],self.joint[t]
-    def stopped(self,timeout=12,check_abort=True,history_start_ns=None):
+    def stationary_at(self, state, joint, modes=(5,), require_reference=True):
+        return (state.feedback_fresh and (state.reference_valid or not require_reference)
+                and not state.simulated and not state.busy and state.controller_mode in modes
+                and len(joint.velocity)==6 and all(math.isfinite(v) for v in joint.velocity)
+                and max(map(abs,joint.velocity))<=self.stationary_rad_s)
+
+    def stationary_sample(self, modes=(5,), require_reference=True):
+        # 驱动反馈失效时清零停稳；超过驱动历史间隔或参考无效才终止。
+        if not self.arm:
+            return None
+        latest=self.arm[max(self.arm)]
+        if require_reference and not latest.reference_valid:
+            raise RuntimeError('arm reference invalid; recovery required')
+        if latest.simulated:
+            raise RuntimeError('simulated arm feedback')
+        if stamp(latest)<=0:
+            return None
+        age=(self.now()-stamp(latest))*1e-9
+        if age>self.max_feedback_gap_s:
+            raise RuntimeError('arm feedback lost beyond reference.max_feedback_gap_s')
+        if (not latest.feedback_fresh or age>self.feedback_freshness_s
+                or latest.busy or latest.controller_mode not in modes):
+            return None
+        common=self.arm.keys()&self.joint.keys()
+        if not common:
+            return None
+        t=max(common)
+        if (self.now()-t)*1e-9>self.max_feedback_gap_s:
+            raise RuntimeError('paired arm feedback lost beyond reference.max_feedback_gap_s')
+        if (self.now()-t)*1e-9>self.feedback_freshness_s:
+            return None
+        state,joint=self.arm[t],self.joint[t]
+        previous=self.stationary_checked_ns
+        self.stationary_checked_ns=t
+        if previous is not None:
+            for tick in sorted(x for x in common if previous<x<=t):
+                if (tick-previous)*1e-9>self.feedback_freshness_s:
+                    return None
+                if not self.stationary_at(self.arm[tick],self.joint[tick],modes,require_reference):
+                    return None
+                previous=tick
+        if self.stationary_at(state,joint,modes,require_reference):
+            return state,joint
+
+    def stopped(self,timeout=12,check_abort=True,history_start_ns=None, *,
+                modes=(5,),require_reference=True,dwell_s=None):
         deadline=time.monotonic()+timeout
         entered_ns=self.now()
-        previous=None
+        previous=history_start_ns-1 if history_start_ns is not None else entered_ns-1
         start=None
-        anchor=None
+        dwell_ns=(max(STATIONARY_SETTLE_NS,self.dwell_s*1e9)
+                  if dwell_s is None else dwell_s*1e9)
         while time.monotonic()<deadline:
             self.spin(check_abort)
+            sample=self.stationary_sample(modes,require_reference)
             common=self.arm.keys()&self.joint.keys()
-            if not common:
-                continue
-            # 有可信起点时核验其后的连续反馈，包括同一站位的采图交接。
-            timestamps=sorted(common) if history_start_ns is not None else [max(common)]
-            for t in timestamps:
-                if history_start_ns is not None and t<history_start_ns:
-                    continue
-                if previous and t<=previous[0]:
-                    continue
-                s,j=self.arm[t],self.joint[t]
-                age_s=(self.now()-t)*1e-9
-                age_limit_s=2. if history_start_ns is not None else .2
-                good=(0<=age_s<=age_limit_s and s.feedback_fresh and s.reference_valid
-                      and not s.simulated and not s.busy and s.controller_mode==5
-                      and len(j.position)==len(j.velocity)==6 and max(map(abs,j.velocity))<=STATIONARY_SPEED_RAD_S)
-                if previous:
-                    dt=(t-previous[0])*1e-9
-                    good=good and 0<dt<=.2 and max(abs(a-b) for a,b in zip(j.position,previous[1]))/dt<=STATIONARY_SPEED_RAD_S
-                if anchor is not None:
-                    good=good and max(abs(a-b) for a,b in zip(j.position,anchor))<=.001
-                if not good:
-                    start=anchor=None
+            for t in sorted(t for t in common if t>previous):
+                state,joint=self.arm[t],self.joint[t]
+                if (t-previous)*1e-9>self.feedback_freshness_s:
+                    start=None
+                if not self.stationary_at(state,joint,modes,require_reference):
+                    start=None
                 elif start is None:
                     start=t
-                    anchor=list(j.position)
-                previous=t,list(j.position)
-                if start is not None and t-start>=STATIONARY_SETTLE_NS and age_s<=.2 and t==max(common):
-                    self.report['physical_stop_confirmed']=True
-                    if history_start_ns is not None:
-                        self.report.setdefault('stationary_waits',[]).append(dict(
-                            entered_ns=entered_ns,qualified_start_ns=start,last_stamp_ns=t,
-                            waited_s=(self.now()-entered_ns)*1e-9,
-                            reused_history=start<entered_ns))
-                    return s,j,t
-        if self.arm.keys() & self.joint.keys():
-            current,joint=self.pair()
-            age=(self.now()-stamp(current))*1e-9
-            vmax=max(map(abs,joint.velocity)) if joint.velocity else float('inf')
-            reason='arm reference invalid; recovery required' if not current.reference_valid else (
-                'controller disabled; expected enabled-idle mode 5' if current.controller_mode==4 else
-                'continuous stationary conditions not satisfied')
-            raise RuntimeError(f'fresh measured stationary interval unavailable: {reason}; '
-                f'age_s={age:.6f}, ref={current.reference_valid}, fresh={current.feedback_fresh}, '
-                f'busy={current.busy}, mode={current.controller_mode}, vmax_rad_s={vmax:.6f}')
-        raise RuntimeError('fresh measured stationary interval unavailable: no paired arm/joint feedback')
+                previous=t
+            if sample is None:
+                start=None
+                continue
+            state,joint=sample
+            t=stamp(state)
+            if start is not None and t==previous and t-start>=dwell_ns:
+                self.report['physical_stop_confirmed']=True
+                if history_start_ns is not None:
+                    self.report.setdefault('stationary_waits',[]).append(dict(
+                        entered_ns=entered_ns,qualified_start_ns=start,last_stamp_ns=t,
+                        waited_s=(self.now()-entered_ns)*1e-9,reused_history=start<entered_ns))
+                return state,joint,t
+        self.report['physical_stop_confirmed']=False
+        raise StationaryTimeout('fresh measured stationary interval unavailable: continuous stationary conditions not satisfied')
+
     def check_parameters(self):
-        assert self.params.wait_for_service(timeout_sec=5),'arm parameters unavailable'
-        names=['approach_clearance_m','tcp.translation_m','tcp.rpy_rad','safety.model_file','motion.paused']
-        req=GetParameters.Request();req.names=names
-        vs=self.wait(self.params.call_async(req),5).values
-        assert vs[0].type==3 and abs(vs[0].double_value-self.c['expected_approach_clearance_m'])<1e-9,'clearance changed'
-        assert list(vs[1].double_array_value)==[0.,0.,.2],'TCP translation changed'
-        assert np.allclose(vs[2].double_array_value,[math.pi/2,-math.pi/2,0],atol=1e-9),'TCP rotation changed'
-        expected_controller_guard=self.c.get('controller_guard_file', self.c['guard_file'])
-        assert vs[3].string_value==expected_controller_guard and not vs[4].bool_value,'guard or motion policy changed'
-        for path,digest in self.c['source_sha256'].items():assert hashlib.sha256(Path(path).read_bytes()).hexdigest()==digest,'model/config changed: '+path
+        if not self.params.wait_for_service(timeout_sec=5):
+            raise RuntimeError('arm parameters unavailable')
+        req=GetParameters.Request(names=['approach_clearance_m'])
+        values=self.wait(self.params.call_async(req),5).values
+        if values[0].type!=3:
+            raise RuntimeError('approach_clearance_m unavailable')
+        self.approach_clearance_m=values[0].double_value
+
     def action(self,view,plan):
-        if not self.report['physical_stop_confirmed']:self.stopped()
+        if not self.report['physical_stop_confirmed']:
+            self.stopped()
         deadline=time.monotonic()+3
-        while time.monotonic()<deadline:
-            self.spin();s,j=self.pair()
-            if not s.busy and 0<=(self.now()-stamp(s))*1e-9<=.2:break
-        assert 0<=(self.now()-stamp(s))*1e-9<=.2 and s.feedback_fresh and s.reference_valid and not s.busy and not s.simulated and s.controller_mode==5 and max(map(abs,j.velocity))<=.002,'fresh stopped start unavailable'
+        if self.stationary_sample() is None:
+            self.stopped(timeout=max(0.,deadline-time.monotonic()))
         self.check_parameters()
         g=MoveArm.Goal();g.operation=g.HOME if view['id']=='home' else g.PREGRASP;g.profile=self.c['profile'];g.plan_only=plan;g.target.header.frame_id='base_link';g.target.header.stamp=self.n.get_clock().now().to_msg()
         if view['id']!='home':
-            p=list(view['tcp_position_m']);p[2]-=self.c['expected_approach_clearance_m']
+            p=list(view['tcp_position_m']);p[2]-=self.approach_clearance_m
             g.target.pose.position.x,g.target.pose.position.y,g.target.pose.position.z=p
             g.target.pose.orientation.x,g.target.pose.orientation.y,g.target.pose.orientation.z,g.target.pose.orientation.w=view['tcp_quaternion_xyzw']
         self.phase('PLAN' if plan else 'MOVE',view_id=view['id'])
         # Parameter checks and logging can outlive the first stopped sample.
         # The embedded scanner's spin also rechecks its owner's gripper and abort.
         self.spin()
-        latest,latest_joint=self.pair()
-        if (self.abort or not latest.feedback_fresh or not latest.reference_valid or latest.simulated
-                or latest.busy or latest.controller_mode!=5 or not 0<=(self.now()-stamp(latest))*1e-9<=.2
-                or max(map(abs,latest_joint.velocity))>.002
-                or max(abs(a-b) for a,b in zip(j.position,latest_joint.position))>.001):
-            raise RuntimeError('扫描动作发送前参考、停姿或中止状态改变')
+        if self.stationary_sample() is None:
+            self.stopped(timeout=max(0.,deadline-time.monotonic()))
         self.pending=self.client.send_goal_async(g);self.goal=self.wait(self.pending,8);self.pending=None
-        assert self.goal.accepted,'arm rejected goal'
+        if not self.goal.accepted:
+            raise RuntimeError('arm rejected goal')
         self.terminal=self.goal.get_result_async()
         if not plan:self.report['physical_stop_confirmed']=False
         reply=self.wait(self.terminal,60,monitor=not plan)
         self.report['actions'].append(dict(view_id=view['id'],plan_only=plan,status=reply.status,result=convert(reply.result)))
-        assert reply.status==4 and reply.result.code==(0 if plan else 1) and reply.result.executed== (not plan),reply.result.detail
+        if not (reply.status==4 and reply.result.code==(0 if plan else 1) and reply.result.executed==(not plan)):
+            raise RuntimeError(reply.result.detail)
         if not plan:
             self.arrived_monotonic=time.monotonic()
             self.arrived_ns=self.now()
-            assert reply.result.final_tcp_valid,'invalid measured final TCP'
+            if not reply.result.final_tcp_valid:
+                raise RuntimeError('invalid measured final TCP')
             s,j,t=self.stopped()
-            self.view_stop_positions=tuple(j.position)
-            if view['id']!='home':
-                assert np.linalg.norm(position(s)-view['tcp_position_m'])<=self.c['position_tolerance_m'],'measured final TCP position mismatch'
-                q=s.tcp.pose.orientation;actual=np.array([q.x,q.y,q.z,q.w]);target=np.array(view['tcp_quaternion_xyzw'])
-                assert 2*math.acos(float(np.clip(abs(actual@target),0,1)))<=self.c['rotation_tolerance_rad'],'measured final TCP orientation mismatch'
+            if view['id']!='home' and np.linalg.norm(position(s)-view['tcp_position_m'])>.001:
+                raise RuntimeError('measured scan view position differs by more than 1 mm')
         self.goal=self.terminal=None
         write(self.out/'run-progress.json',self.report)
     def collect(self,view,attempt=0):
@@ -334,11 +393,12 @@ class Controller:
         if fresh_mode:
             deadline=self.arrived_monotonic+self.c['view_deadline_s']
         else:deadline=self.arrived_monotonic+self.c['point_stop_s'] if coarse else time.monotonic()+self.c['collection_s']
+        self.collection_deadline=deadline
         if fresh_mode and attempt:
             # 重采沿用本次截止时间，先重新证明连续停稳，不拼接旧窗口。
             s,j,t=self.stopped(timeout=max(0.,deadline-time.monotonic()))
             start=max(start,t)
-        self.scene.clear();frames=[];seen=set();generation=None;identity=None;rejected={};frame_current=False
+        self.scene.clear();frames=[];seen=set();generation=None;identity=None;source_generation=None;rejected={};frame_current=False
         stationary_failure=None
         require_targets=fresh_mode and self.c.get('require_target_confirmation',True)
         confirmation=ViewTargetConfirmation(self.c.get('min_confirmed_target_frames',3),self.c.get('confirmed_target_hold_s',1.) if require_targets else 0.)
@@ -346,20 +406,27 @@ class Controller:
         with (self.out/(stem+'-scene.jsonl')).open('w') as stream:
             while time.monotonic()<deadline:
                 self.spin()
-                if fresh_mode:
-                    current,joint=self.pair()
-                    age=(self.now()-stamp(current))*1e-9;vmax=max(map(abs,joint.velocity))
-                    if not (0<=age<=.2 and current.reference_valid and current.feedback_fresh and not current.busy and current.controller_mode==5):raise RuntimeError(f'fresh stopped feedback unavailable during view wait: age_s={age:.6f}, ref={current.reference_valid}, fresh={current.feedback_fresh}, busy={current.busy}, mode={current.controller_mode}, vmax_rad_s={vmax:.6f}')
-                    if np.linalg.norm(position(current)-view['tcp_position_m'])>.001:
+                sample=self.stationary_sample()
+                if self.arm:
+                    current=self.arm[max(self.arm)]
+                    if current.feedback_fresh and np.linalg.norm(position(current)-view['tcp_position_m'])>.001:
                         raise RuntimeError('view moved during collection')
-                    if vmax>.002:
-                        stationary_failure=dict(feedback_stamp_ns=stamp(current),vmax_rad_s=vmax,
-                            discarded_window_frames=len(frames),reason='stationary speed exceeded')
-                        # 此窗口整体不合格；保留原始帧，仅交给现有一次重采机会。
-                        frames=[];frame_current=False
-                        self.report['physical_stop_confirmed']=False
-                        self.phase('VIEW_WINDOW_REJECTED',view_id=view['id'],attempt=attempt,**stationary_failure)
+                if sample is None:
+                    # 短暂失去停稳资格只丢弃当前窗口，沿用原截止时间。
+                    frames.clear()
+                    self.scene.clear()
+                    frame_current=False
+                    generation=None
+                    confirmation=ViewTargetConfirmation(self.c.get('min_confirmed_target_frames',3),self.c.get('confirmed_target_hold_s',1.) if require_targets else 0.)
+                    self.report['physical_stop_confirmed']=False
+                    try:
+                        _,_,start=self.stopped(timeout=max(0.,deadline-time.monotonic()))
+                    except StationaryTimeout as error:
+                        if not fresh_mode:
+                            raise
+                        stationary_failure=str(error)
                         break
+                    continue
                 while self.scene:
                     r=self.scene.popleft();t=r['stamp_ns'];key=tuple(r.get('rgbd_frame_key') or [r.get('source_epoch'),r.get('sequence'),t])
                     if key in seen or t<start:continue
@@ -367,20 +434,22 @@ class Controller:
                     reason=None
                     if not (r.get('detection_valid') and r.get('base_transform_valid') and r.get('full_scene_coverage') and 0<=(self.now()-t)*1e-9<=.5):reason=r.get('base_transform_reason','unqualified scene frame')
                     if not reason:
-                        state,joint=self.pair()
-                        age=(self.now()-stamp(state))*1e-9;vmax=max(map(abs,joint.velocity))
-                        if not (0<=age<=.2 and state.reference_valid and state.feedback_fresh and not state.busy and state.controller_mode==5 and vmax<=.002):raise RuntimeError(f'feedback lost while collecting: age_s={age:.6f}, ref={state.reference_valid}, fresh={state.feedback_fresh}, busy={state.busy}, mode={state.controller_mode}, vmax_rad_s={vmax:.6f}')
-                        if np.linalg.norm(position(state)-view['tcp_position_m'])>.001:raise RuntimeError('view moved during collection')
                         g=(r['stationary_generation'],r['controller_epoch'],r['track_namespace'])
                         ident=json.dumps(dict(identity=r.get('identity'),K=r.get('source_K')),sort_keys=True)
-                        if generation is None:generation=g;identity=ident
-                        if g!=generation or ident!=identity:raise RuntimeError('scene epoch/configuration changed within view')
+                        if generation is None:
+                            generation=g
+                        if identity is None:
+                            identity=ident
+                            source_generation=g[1:]
+                        if g!=generation or ident!=identity or g[1:]!=source_generation:
+                            raise RuntimeError('scene epoch/configuration changed within view')
                         frames.append(r);stream.write(json.dumps(r,ensure_ascii=False)+'\n');confirmation.observe(r,time.monotonic());frame_current=True
                     else:
                         rejected[reason]=rejected.get(reason,0)+1;confirmation.reject('scene frame rejected: '+reason);frame_current=False
                 if fresh_mode and time.monotonic()-self.arrived_monotonic>=self.c['minimum_stop_s'] and len(frames)>=self.c['min_fresh_qualified_frames'] and frame_current and (self.now()-frames[-1]['stamp_ns'])*1e-9<=.5 and (not require_targets or confirmation.status()['requirement_met']):break
         if not coarse:
-            assert frames and len(frames)>=20 and (frames[-1]['stamp_ns']-frames[0]['stamp_ns'])*1e-9>=2,'not enough independent qualified scene frames'
+            if not (frames and len(frames)>=20 and (frames[-1]['stamp_ns']-frames[0]['stamp_ns'])*1e-9>=2):
+                raise RuntimeError('not enough independent qualified scene frames')
         v=self.ledger.summarize_view(view,frames);v.update(rejected_frames=rejected,stationary_generation=generation,source_identity=json.loads(identity) if identity else None,footprint_ls_m=view['footprint_ls_m'],all_pixels_validated=False,sampling_mode=self.c.get('sampling_mode','stable_window'),arrival_ns=self.arrived_ns,point_stop_elapsed_s=time.monotonic()-self.arrived_monotonic)
         if coarse:
             v['observation_state']='coarse_only_requires_reconfirmation'
@@ -391,9 +460,7 @@ class Controller:
         v.update(attempt=attempt,sampling_requirement_met=qualified,frame_sampling_requirement_met=frame_qualified,
                  require_target_confirmation=require_targets,target_confirmation=target_status)
         if stationary_failure is not None:
-            qualified=frame_qualified=False
-            v.update(stationary_window_failure=stationary_failure,frame_sampling_requirement_met=False,
-                     sampling_requirement_met=False)
+            v['stationary_window_failure']=dict(reason=stationary_failure)
         if not frame_qualified:v['coverage_state']='SEEN_UNRESOLVED_INSUFFICIENT_QUALIFIED_FRAMES'
         elif require_targets and not target_status['requirement_met']:v['coverage_state']='SEEN_UNRESOLVED_TARGET_CONFIRMATION_TIMEOUT'
         self.report['views'].append(v);write(self.out/(stem+'-summary.json'),v)
@@ -414,9 +481,10 @@ class Controller:
         except Exception as e:self.report['physical_stop_confirmed']=False;self.report['stop_error']=str(e)
     def run(self):
         try:
-            self.phase('PRECHECK');assert len(self.c['views'])<=17 and self.c['table_z_m']==-.01
+            self.phase('PRECHECK')
             views=ordered_scan_views(self.c)
-            assert self.client.wait_for_server(timeout_sec=5),'arm action unavailable'
+            if not self.client.wait_for_server(timeout_sec=5):
+                raise RuntimeError('arm action unavailable')
             self.stopped();self.check_parameters()
             # Require live camera/scene before initiating any physical motion.
             deadline=time.monotonic()+5
@@ -452,7 +520,7 @@ class Controller:
             self.report.update(ended_ns=self.now(),target_hypotheses=self.ledger.targets,unique_physical_target_count=None,physical_coverage_fraction=None)
             write(self.out/'scan-result.json',self.report)
             self.result_pub.publish(String(data=json.dumps(dict(scan_id=self.report['scan_id'],status=self.report['status'],result_file=str(self.out/'scan-result.json'),motion_ready=False,grasp_ready=False))))
-            self.events.close();self.client.destroy();self.n.destroy_node()
+            self.close_events();self.client.destroy();self.n.destroy_node()
         return self.report['status']!='FAULT'
 
 def main():

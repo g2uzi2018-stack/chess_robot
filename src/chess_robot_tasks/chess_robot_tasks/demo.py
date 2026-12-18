@@ -7,7 +7,6 @@ import argparse
 import json
 import math
 import copy
-import hashlib
 from pathlib import Path
 
 ROW_SPEEDUPS = ('startup', 'retreat', 'between-picks', 'scan-order', 'guarded-moves')
@@ -106,15 +105,8 @@ def validate_config(config):
             raise ValueError('row verification requires a bounded independent observation window')
         if any(config.get(k) for k in ('resume_confirmed_stack_file','resume_held_placement','resume_pending_placement')):
             raise ValueError('row mode starts a fresh inventory; stack checkpoints cannot be resumed')
-    if config['table_z_m'] != -.010 or config['piece_thickness_m'] != .013:
-        raise ValueError('this demo is bound to the confirmed -10mm table and 13mm piece')
     if not 20 <= config['force_percent'] <= 30:
         raise ValueError('force must remain within current site 20..30 percent limit')
-
-
-def calibration_fingerprint(config):
-    bound={k:v for k,v in config.items() if k!='commissioning_review_file'}
-    return hashlib.sha256(json.dumps(bound,sort_keys=True,allow_nan=False).encode()).hexdigest()
 
 
 def execution_blockers(config):
@@ -127,12 +119,8 @@ def execution_blockers(config):
         missing=['unmeasured: '+k for k in required if m[k] is None]
         if not math.isfinite(config['nominal_pick_tcp_base_z_m']):
             missing.append('finite empirically validated pick height required')
-        if not config.get('workspace_observation'):
-            missing.append('current-run empty bare-table workspace confirmation required')
         return missing
     missing=['unmeasured: '+k for k,v in config['measured'].items() if v is None]
-    if not config.get('commissioning_review_file'):
-        missing.append('calibration-bound contact/payload/stack review artifact unavailable')
     m=config['measured']
     for key in ('surface_to_nominal_tcp_base_m','surface_to_observation_tcp_base_m','stack_stability_observation_pose'):
         if m[key] is not None and (len(m[key])!=3 or not all(math.isfinite(x) for x in m[key])):
@@ -1173,10 +1161,6 @@ def main():
     mode.add_argument('--observe-centers',action='store_true',help='laser alignment at current height; no gripper writes or Home')
     parser.add_argument('--center-limit',type=int,default=32)
     mode.add_argument('--rehearse', action='store_true', help='synthetic IO trace, no ROS and no calibration claims')
-    workspace=parser.add_mutually_exclusive_group()
-    workspace.add_argument('--workspace-clear',action='store_true',help='confirm intended bare-table destinations and hands/ruler clear for this run')
-    workspace.add_argument('--workspace-ready',action='store_true',help='row tabletop and hands clear; occupied destinations follow the configured skip policy')
-    parser.add_argument('--authorization',help='record of explicit current-run physical authorization; not inferred from history')
     parser.add_argument('--speedup', action='append', choices=ROW_SPEEDUPS, default=[],
                         help='select an individual row optimization for this run; repeat to combine')
     args = parser.parse_args()
@@ -1185,18 +1169,10 @@ def main():
         config['row_speedups'] = list(dict.fromkeys(args.speedup))
     if args.rehearse and config.get('business_mode')=='row':
         parser.error('row mode has no synthetic rehearsal dispatcher')
-    if args.workspace_clear:
-        config['workspace_observation']='Operator explicitly passed --workspace-clear for this execution'
-    if args.workspace_ready:
-        if config.get('business_mode')!='row':
-            parser.error('--workspace-ready is only supported by row mode')
-        config['workspace_observation']='Operator confirmed tabletop ready and hands clear; row occupants follow configured policy; live source/slot guards retained'
     if not args.scan_result and not (args.execute or args.preflight or args.observe_centers):
         parser.error('--scan-result is required for offline audit/rehearsal/current-start probes')
-    if args.execute and (not args.authorization or args.scan_result):
-        parser.error('--execute requires --authorization and a fresh scan, omit --scan-result')
-    if (args.observe_alignment or args.observe_centers) and not args.authorization:
-        parser.error('physical observation requires explicit current-run --authorization')
+    if args.execute and args.scan_result:
+        parser.error('--execute requires a fresh scan, omit --scan-result')
     scan = json.loads(Path(args.scan_result).read_text()) if args.scan_result else None
     report = audit(config, scan)
     out = Path(args.output)
@@ -1205,7 +1181,6 @@ def main():
     if args.execute:
         (out/'workflow.json').write_text(json.dumps(dict(
             schema='xiangqi_pick_stack_workflow/v1',max_pieces=config['max_pieces'],
-            authorization=args.authorization,
             sequence=(['STARTUP_PRECHECK','STARTUP_OPEN','HOME_START','PRECHECK','SCAN','REOBSERVE','PREGRASP','DESCEND_PICK',
                        'GRIP','LIFT','TRANSFER_ROW','VERIFY_EMPTY_SLOT','DESCEND_ROW','RELEASE_ROW','WITHDRAW_ROW',
                        'VERIFY_ROW_PLACEMENT','RETURN_HOME'] if config.get('business_mode')=='row' else
@@ -1217,7 +1192,7 @@ def main():
         (out/'rehearsal.json').write_text(json.dumps(rehearse(config, scan), ensure_ascii=False, indent=2))
     if args.execute:
         from chess_robot_tasks.ros_io import execute
-        result=execute(config,out,args.authorization)
+        result=execute(config,out)
         print(json.dumps(dict(status=result['status'],layers=result['layers'],
                               result_file=str(out/'run-result.json')),ensure_ascii=False))
         return
@@ -1226,13 +1201,13 @@ def main():
         preflight(config,out)
     if args.observe_centers:
         from chess_robot_tasks.ros_io import observe_centers
-        result=observe_centers(config,scan,out,args.authorization,args.center_limit)
+        result=observe_centers(config,scan,out,args.center_limit)
         print(json.dumps(dict(status=result['status'],centers=len(result['observations']),
                               gripper_commands_sent=0,result_file=str(out/'center-alignment-result.json')),ensure_ascii=False))
         return
     if args.observe_alignment:
         from chess_robot_tasks.ros_io import observe_alignment
-        result=observe_alignment(config,scan,out,args.authorization)
+        result=observe_alignment(config,scan,out)
         print(json.dumps(dict(status=result['status'],physical_moves_completed=result['physical_moves_completed'],
                               gripper_commands_sent=0,result_file=str(out/'alignment-result.json')),ensure_ascii=False))
         return

@@ -1,4 +1,5 @@
 """Publication-style static views of the offline workspace analysis."""
+import yaml
 import argparse
 import csv
 import hashlib
@@ -28,7 +29,7 @@ def main():
     sys.path.insert(0,str(a.project/'tools/description'))
     from geometry_report import RobotGeometry
     robot=RobotGeometry(a.project/'src/chess_robot_description/urdf/nova5_with_ag95.urdf',[a.project/'src'])
-    home_q=json.loads((a.project/'config/arm/home_reference.json').read_text())['joint_positions_rad']
+    home_q=yaml.safe_load((a.project/'config/arm/home.yaml').read_text())['chess_robot_arm']['ros__parameters']['home']['joint_positions_rad']
     meshes,_=robot.posed({**{f'joint{i+1}':q for i,q in enumerate(home_q)},'left_outer_knuckle_joint':.47},'visual','base_link')
     COLORS={'raw':'#d9e0e5','risk':'#ecaa54','healthy':'#60bfb6','corridor':'#155c84'}
     cmap=ListedColormap(['#ffffff',COLORS['risk'],COLORS['healthy'],COLORS['corridor']])

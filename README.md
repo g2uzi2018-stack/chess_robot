@@ -40,7 +40,7 @@ ros2 run chess_robot_tasks scan_controller   --config config/scan/scan.current.j
 ```
 
 输出目录换成尚不存在的批次名。规划需要相应 ROS 节点和当前配置；该命令没有 `--execute`，不会执行扫描运动。
-实际运动的前提、完成条件、停止和恢复方式见对应操作文档。Ctrl+C 的取消请求不能单独证明实体已停稳。
+执行扫描或抓放时添加 `--execute`；开发版排棋先执行 `bash src/chess_robot_tasks/scripts/run_dev_site.sh start`，再执行 `bash src/chess_robot_tasks/scripts/run_dev_site.sh row`，按实际恢复需要传入 `--no-unobserved-motion`。实际运动的前提、完成条件、停止和恢复方式见对应操作文档。Ctrl+C 的取消请求不能单独证明实体已停稳。
 
 **开发工作区与现场正在运行的版本不同。** 现场服务仍使用原来的冻结目录和安装；修改、构建此工作区不会自动切换服务。
 当前开发构建不包含那些冻结目录中独有的视觉或预览修改。切换前须分别核对源码、参数、模型、状态及实际服务入口。

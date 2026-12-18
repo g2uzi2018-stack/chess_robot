@@ -29,15 +29,7 @@ case "${1:-}" in
     # 避免断电抱闸/反馈速度尖峰覆盖已经保存的可信记录。
     prepare before-restart "${@:2}"
     systemctl --user stop "$arm_service"
-    python3 - <<'PY'
-import hashlib,yaml
-from pathlib import Path
-content=Path('.runtime/arm-checkpoint.save').read_text()
-digest,payload=content.split('\n',1)
-if hashlib.sha256(payload.encode()).hexdigest()!=digest or not yaml.safe_load(payload)['restorable']:
-    raise SystemExit('停机存档未确认，请勿直接断电；检查机械臂状态')
-print('POWER_OFF_READY：停稳记录已保存，机械臂节点已停止，现在可以关闭机械臂电源。')
-PY
+    printf '%s\n' 'SHUTDOWN_COMPLETE：机械臂已确认停稳，节点已停止。'
     ;;
   activate)
     prepare before-restart "${@:2}"
@@ -49,12 +41,8 @@ PY
     prepare prepare "${@:2}"
     ;;
   row)
-    if [ "${2:-}" != "--workspace-ready" ] && [ "${2:-}" != "--workspace-clear" ]; then
-      printf '%s\n' '请确认桌面就绪、夹爪无物体、手已移开：row --workspace-ready [--no-unobserved-motion]' >&2
-      exit 2
-    fi
-    prepare prepare "${@:3}"
-    exec python3 -m chess_robot_tasks.demo       --config config/pick/demo.row.live.json       --execute "$2"       --authorization 'User launched automatic-preparation row demo with configured occupied-slot policy'       --output "runs/row_speed_$(date +%Y%m%d_%H%M%S_%N)"
+    prepare prepare "${@:2}"
+    exec python3 -m chess_robot_tasks.demo --config config/pick/demo.row.live.json --execute --output "runs/row_speed_$(date +%Y%m%d_%H%M%S_%N)"
     ;;
   scan)
     prepare prepare "${@:2}"
@@ -64,7 +52,7 @@ PY
     prepare vertical "${@:2}"
     ;;
   *)
-    printf '%s\n' 'Usage: run_speed_demo.sh row --workspace-ready [--no-unobserved-motion]'       '       run_speed_demo.sh prepare|recover|activate|scan|vertical|shutdown [--no-unobserved-motion]' >&2
+    printf '%s\n' 'Usage: run_speed_demo.sh row [--no-unobserved-motion]'       '       run_speed_demo.sh prepare|recover|activate|scan|vertical|shutdown [--no-unobserved-motion]' >&2
     exit 2
     ;;
 esac

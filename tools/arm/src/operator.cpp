@@ -295,16 +295,13 @@ void saveHome(const Capture &c, const std::filesystem::path &directory,
   require(c.frames >= 2, "invalid Home capture");
   const auto canonical_path = std::filesystem::weakly_canonical(canonical);
   const auto project = canonical_path.parent_path().parent_path().parent_path();
-  const auto mirror = project / "src/chess_robot_arm/config/home.yaml";
   if (apply) {
     require(std::filesystem::absolute(canonical).lexically_normal() == canonical_path &&
                 canonical_path == project / "config/arm/home.yaml" &&
-                std::filesystem::is_regular_file(mirror) &&
                 std::filesystem::is_regular_file(project / "config/arm/twist_reference.yaml"),
-            "--apply requires project canonical config/arm/home.yaml and package mirror/reference; do not apply an installed copy");
-    require(std::filesystem::weakly_canonical(directory) != canonical_path.parent_path() &&
-                std::filesystem::weakly_canonical(directory) != mirror.parent_path(),
-            "capture directory must not overwrite canonical or package configuration");
+            "--apply requires project canonical config/arm/home.yaml and twist reference; do not apply an installed copy");
+    require(std::filesystem::weakly_canonical(directory) != canonical_path.parent_path(),
+            "capture directory must not overwrite canonical configuration");
   }
   YAML::Node root;
   if (std::filesystem::exists(canonical))
@@ -320,7 +317,7 @@ void saveHome(const Capture &c, const std::filesystem::path &directory,
   }
   home["joint_names"] = names;
   home["joint_positions_rad"] = positions;
-  home["taught"] = true;
+  home.remove("taught");
   YAML::Emitter emitter;
   emitter.SetDoublePrecision(17);
   emitter << root;
@@ -345,47 +342,9 @@ void saveHome(const Capture &c, const std::filesystem::path &directory,
     return;
   require(std::filesystem::is_regular_file(canonical),
           "canonical Home must already exist; supply --home-file");
-  auto metadata = canonical.parent_path() / "home_reference.json";
-  const auto old_yaml = readFile(canonical);
-  const bool had_metadata = std::filesystem::exists(metadata);
-  auto old_metadata = had_metadata ? readFile(metadata) : std::string();
-  const auto old_mirror = apply ? readFile(mirror) : std::string();
-  write(directory / "previous_home.yaml", old_yaml);
-  write(directory / "previous_package_home.yaml", old_mirror);
-  if (had_metadata)
-    write(directory / "previous_home_reference.json", old_metadata);
-  // A marker makes an interrupted two-file update observable at the next
-  // launch.
-  auto marker = canonical.parent_path() / ".home_update_pending";
-  require(!std::filesystem::exists(marker),
-          "unfinished Home update exists; inspect capture backups first");
-  write(marker, std::filesystem::absolute(directory).string() + "\n");
-  try {
-    replace(canonical, yaml);
-    replace(metadata, json.str());
-    replace(mirror, yaml);
-    std::filesystem::remove(marker);
-    syncParent(marker);
-  } catch (...) {
-    const auto original=std::current_exception();
-    std::string failures;
-    auto rollback=[&](const auto &path,const std::string &bytes) {
-      try {replace(path,bytes);} catch(const std::exception &e) {failures+="; "+path.string()+": "+e.what();}
-    };
-    // Attempt every restoration independently; a failed package rollback must
-    // never prevent restoring the canonical provenance JSON.
-    rollback(canonical,old_yaml);
-    rollback(mirror,old_mirror);
-    if (had_metadata) rollback(metadata,old_metadata);
-    else {
-      try {std::filesystem::remove(metadata);syncParent(metadata);}
-      catch(const std::exception &e) {failures+="; metadata removal: "+std::string(e.what());}
-    }
-    require(failures.empty(),"Home apply rollback incomplete; pending marker retained; inspect backups"+failures);
-    std::filesystem::remove(marker);
-    syncParent(marker);
-    std::rethrow_exception(original);
-  }
+  write(directory / "previous_home.yaml", readFile(canonical));
+  // 正式目标只有根 Home；采集来源和旧目标保存在本次采集目录。
+  replace(canonical, yaml);
 }
 
 std::string returnHome(const Settings &s, const Joints &target, Reader read,

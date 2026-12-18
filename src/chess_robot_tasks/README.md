@@ -5,10 +5,10 @@
 
 从项目根目录构建：`bash tools/build.sh --packages-up-to chess_robot_tasks`，然后 `source tools/env.sh`。
 纯规划扫描：`ros2 run chess_robot_tasks scan_controller --config config/scan/scan.current.json --output runs/<新批次>`。
-抓放入口：`bash src/chess_robot_tasks/scripts/run_once.sh --help`。
+抓放入口：`bash src/chess_robot_tasks/scripts/run_once.sh --help`；实体抓放使用 `--execute`。
 现场演示入口：`bash src/chess_robot_tasks/scripts/run_speed_demo.sh`，无参数只打印用法。
 
-开发版整套实机入口为 `bash src/chess_robot_tasks/scripts/run_dev_site.sh check|start|row|shutdown`，各子命令及现场确认方法见[演示与恢复](../../docs/operations/demo-speed.md)。
+开发版整套实机入口为 `bash src/chess_robot_tasks/scripts/run_dev_site.sh check|start|row|shutdown`，预览、渲染、面板为可选服务，各子命令及现场确认方法见[演示与恢复](../../docs/operations/demo-speed.md)。
 
 项目配置在 `config/scan/`、`config/pick/`；输出在显式指定的 `runs/<批次>/`。
 完整操作和现有动作条件见 [抓放操作](../../docs/operations/pick-place.md)、[演示与恢复](../../docs/operations/demo-speed.md)。

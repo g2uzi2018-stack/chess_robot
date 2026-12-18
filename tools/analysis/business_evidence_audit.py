@@ -1,11 +1,12 @@
 """Independent offline margins for exact business trajectories and feedback."""
+import yaml
 import argparse,csv,gzip,json,pathlib,subprocess
 import numpy as np
 p=argparse.ArgumentParser();p.add_argument('run',type=pathlib.Path)
 p.add_argument('--evaluator',type=pathlib.Path,required=True)
 p.add_argument('--project-root',type=pathlib.Path,default=pathlib.Path(__file__).resolve().parents[2]);a=p.parse_args()
 root=a.project_root;run=a.run
-result=json.loads((run/'results.json').read_text());home=np.array(json.loads((root/'config/arm/home_reference.json').read_text())['joint_positions_rad'])
+result=json.loads((run/'results.json').read_text());home=np.array(yaml.safe_load((root/'config/arm/home.yaml').read_text())['chess_robot_arm']['ros__parameters']['home']['joint_positions_rad'])
 sets={}
 for path in sorted(run.glob('*_trajectory.json.gz')):
     with gzip.open(path,'rt') as f:sets[path.name.removesuffix('_trajectory.json.gz')]=np.array(json.load(f)['q'])

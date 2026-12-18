@@ -41,7 +41,7 @@ def main():
     root=args.project_root.resolve();out=pathlib.Path(args.out)
     out.mkdir(parents=True,exist_ok=False)
     cfg=root/'src/chess_robot_arm/config';model=root/'src/chess_robot_description/urdf/nova5_with_ag95.urdf'
-    home=np.array(json.loads((root/'config/arm/home_reference.json').read_text())['joint_positions_rad'])
+    home=np.array(yaml.safe_load((root/'config/arm/home.yaml').read_text())['chess_robot_arm']['ros__parameters']['home']['joint_positions_rad'])
     reference=np.array(yaml.safe_load((root/'config/arm/twist_reference.yaml').read_text())['chess_robot_arm']['ros__parameters']['reference']['joint_positions_rad'])
     if args.initialize_reference_at_home and (args.execute_local or args.negative_local or args.expanded_plan_only) and np.max(np.abs(home-reference))>.12+.03:
         parser.error('historical initialization pose is outside the daily commissioning envelope; restore a trusted checkpoint at the daily endpoint with --checkpoint-file and --no-unobserved-motion; the motion envelope is never expanded for initialization')
@@ -61,7 +61,7 @@ def main():
     node.create_subscription(JointState,'/arm/joint_states',receive_joints,100)
     client=ActionClient(node,MoveArm,'/arm/move');initialize=node.create_client(InitializeReference,'/arm/initialize_reference')
     log=(out/'node.log').open('w')
-    cmd=[str(root/'install/chess_robot_arm/lib/chess_robot_arm/arm_node'),'--ros-args','--params-file',str(cfg/'arm.yaml'),'--params-file',str(cfg/'home.yaml')]
+    cmd=[str(root/'install/chess_robot_arm/lib/chess_robot_arm/arm_node'),'--ros-args','--params-file',str(cfg/'arm.yaml')]
     cmd+=['--params-file',str(root/'config/arm/home.yaml'),'--params-file',str(root/'config/arm/twist_reference.yaml')]
     if args.checkpoint_file:
         cmd+=['-p','checkpoint.file:='+str(args.checkpoint_file.resolve()),'-p','checkpoint.auto_restore:=true','-p','checkpoint.no_unobserved_motion:=true','-p','checkpoint.enable_after_restore:=false']

@@ -93,8 +93,6 @@ def main():
         with tempfile.TemporaryDirectory(prefix='arm_tool_protocol_') as directory:
             directory=pathlib.Path(directory);canonical=directory/'config/arm/home.yaml'
             canonical.parent.mkdir(parents=True);canonical.write_bytes(home_file.read_bytes())
-            mirror=directory/'src/chess_robot_arm/config/home.yaml';mirror.parent.mkdir(parents=True)
-            mirror.write_bytes(home_file.read_bytes())
             reference=canonical.parent/'twist_reference.yaml'
             reference.write_bytes((home_file.parent/'twist_reference.yaml').read_bytes())
             reference_before=reference.read_bytes()
@@ -131,8 +129,8 @@ def main():
             run('capture-home','--output-dir',directory/'candidate');assert canonical.read_bytes()==saved
             run('capture-home','--output-dir',directory/'applied','--apply')
             assert (directory/'applied/previous_home.yaml').read_bytes()==saved
-            assert (canonical.parent/'home_reference.json').exists() and fixture.writes==before
-            assert mirror.read_bytes()==canonical.read_bytes() and reference.read_bytes()==reference_before
+            assert (directory/'applied/home_reference.json').exists() and fixture.writes==before
+            assert (directory/'applied/home.yaml').read_bytes()==canonical.read_bytes() and reference.read_bytes()==reference_before
             events.append('capture candidate preserves canonical; apply updates only temporary files and backs up old Home; zero robot writes')
             fixture.duplicates=True;saved=canonical.read_bytes()
             run('capture-home','--output-dir',directory/'duplicates','--apply',success=False)

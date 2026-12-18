@@ -1,6 +1,4 @@
-# Jetson 开发版排棋入口从项目目录 config/pick/ 读取。保留与现场绕转存档匹配的
-# 已发布 URDF，启动时逐字节核对当前模型和其全部网格。不会修改或复制存档。
-arm_urdf_sha256: e49a804dae1419e5e5ab0c9391ed016762900487f2c4d96fcce290894eb89ce1
+# Jetson 开发版推理与排棋参数，从工作区根目录读取。
 # run_dev_site.sh row 读取此默认列表；显式 --speedup 取代整个列表，[] 沿用原流程。
 row_speedups: [startup, retreat, between-picks, scan-order, guarded-moves]
 # 现有棋子分割和候选检测模型。推理由当前安装的感知包执行。
@@ -16,13 +14,8 @@ inference:
   artifacts:
     XIANGQI_MODEL_ARTIFACT:
       path: runs/xiangqi_roi_batch_eval_20261103_01/artifacts/roi-batch4-fp32.engine
-      sha256: 17c473aef5a43a2846c8464a7de1fc7236efeacad2ba63a6617724305775bf27
     XIANGQI_CANDIDATE_ARTIFACT:
       path: /home/kuang/workspace/xiangqi-yolo-training/20261102-yolo26n-piece-v1/artifacts/yolo26n-piece-fp32-v1/imgsz640-fp32/yolo26n-piece-imgsz640-fp32.engine
-      sha256: 5ef87b3e4f6fd3991586845687a30ee8b5a0819019eb96cd73ebac1a80953a7b
-  source_weights:
-    path: /home/kuang/workspace/xiangqi-yolo-training/20261031-yolo26s-seg-v1/runs/train/weights/best.pt
-    sha256: f4fce2c0217b2ce292820e45f1779654b4cf58da3d156aff6306d56ae6aabf7e
   library_paths:
     PYTHONPATH:
       - runs/perf_ceiling_20261031/01_backend/deps/python

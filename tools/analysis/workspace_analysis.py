@@ -28,7 +28,7 @@ class Study:
         from geometry_report import RobotGeometry
         from chess_robot_description.rigid_geometry import origin
         self.model=RobotGeometry(project/'src/chess_robot_description/urdf/nova5_with_ag95.urdf',[project/'src'])
-        self.home=np.array(json.loads((project/'config/arm/home_reference.json').read_text())['joint_positions_rad'])
+        self.home=np.array(yaml.safe_load((project/'config/arm/home.yaml').read_text())['chess_robot_arm']['ros__parameters']['home']['joint_positions_rad'])
         self.joints=[self.model.joints[f'joint{i}'] for i in range(1,7)]
         self.origins=np.array([origin(j.find('origin')) for j in self.joints])
         self.lower=np.array([float(j.find('limit').get('lower')) for j in self.joints])

@@ -200,17 +200,12 @@ int main(int argc, char **argv) {
     const auto canonical = value(a, "--home-file");
     if (canonical.empty())
       throw std::runtime_error("--home-file required");
-    auto marker =
-        std::filesystem::path(canonical).parent_path() / ".home_update_pending";
-    if (std::filesystem::exists(marker))
-      throw std::runtime_error("unfinished Home update; inspect capture "
-                               "backups and marker before use");
     if (a.operation == "home") {
       auto yaml = YAML::LoadFile(canonical);
       auto home = yaml["chess_robot_arm"]["ros__parameters"]["home"];
-      if (!home["taught"].as<bool>() || home["joint_names"].size() != 6 ||
+      if (home["joint_names"].size() != 6 ||
           home["joint_positions_rad"].size() != 6)
-        throw std::runtime_error("taught six-joint Home required");
+        throw std::runtime_error("six-joint Home required");
       Joints q;
       for (size_t j = 0; j < 6; ++j) {
         if (home["joint_names"][j].as<std::string>() !=

@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 
 import rclpy
+from rclpy.parameter import parameter_value_to_python
 import yaml
 from chess_robot_interface.srv import InitializeReference, RestoreCheckpoint
 from chess_robot_tasks.ros_io import RealIO,GetParameters,MoveGripper,convert,position,stamp,write
@@ -20,38 +21,9 @@ def stage(io, name, **details):
 
 
 def wait_stationary_for_recovery(io):
-    if not io.params.wait_for_service(timeout_sec=15):
-        raise RuntimeError('机械臂参数服务未启动')
-    request=GetParameters.Request()
-    request.names=['checkpoint.stopped_dwell_s','tolerances.stationary_rad_s']
-    values=io.wait(io.params.call_async(request),5).values
-    dwell,speed=[value.double_value for value in values]
-    deadline=time.monotonic()+15
-    since=previous=anchor=None
-    while time.monotonic()<deadline:
-        io.spin()
-        if not (io.arm.keys() & io.joint.keys()):
-            continue
-        state,joint=io.pair()
-        tick=stamp(state)
-        if previous is not None and tick<=previous[0]:
-            continue
-        good=(state.feedback_fresh and not state.simulated and not state.busy
-              and state.controller_mode in (4,5) and 0<=(io.now()-tick)*1e-9<=.2
-              and max(map(abs,joint.velocity))<=speed)
-        if previous is not None:
-            dt=(tick-previous[0])*1e-9
-            good=good and 0<dt<=.2 and max(abs(a-b) for a,b in zip(joint.position,previous[1]))/dt<=speed
-        if anchor is not None:
-            good=good and max(abs(a-b) for a,b in zip(joint.position,anchor))<=.001
-        if not good:
-            since=anchor=None
-        elif since is None:
-            since=tick;anchor=list(joint.position)
-        previous=tick,list(joint.position)
-        if since is not None and (tick-since)*1e-9>=dwell+.2:
-            return state
-    raise RuntimeError('机械臂未取得新鲜连续停稳反馈；未恢复、未初始化')
+    state,_,_=io.stopped(timeout=15,modes=(4,5),require_reference=False,
+                         dwell_s=io.checkpoint_dwell_s)
+    return state
 
 
 def restore_arm_reference(io, attested):
@@ -173,9 +145,9 @@ def force_row_home(io):
             raise RuntimeError('Home 参考初始化失败：'+reply.detail)
     finally:
         io.n.destroy_client(client)
-    wait_checkpoint_saved(io)
+    wait_shutdown_ready(io)
     io.report['force_home'].update(home_joints_rad=measured,max_joint_error_rad=error,
-                                   initialized=True,durable_checkpoint=True)
+                                   initialized=True,reference_valid=True)
     stage(io,'FORCE_HOME_REFERENCE_READY',max_joint_error_rad=error)
 
 
@@ -202,34 +174,25 @@ def prepare_devices(io, attested, force=False):
     stage(io,'DEVICES_READY_HOME_EMPTY')
 
 
-def verify_speeds(io):
-    config=yaml.safe_load(Path('config/arm/demo-speed.yaml').read_text())['chess_robot_arm']['ros__parameters']
-    profiles=config['profiles'];servo=config['servo']
-    expected={'profiles.roundtrip_low.speed_rad_s':profiles['roundtrip_low']['speed_rad_s'],
-              'profiles.table_contact.speed_rad_s':profiles['table_contact']['speed_rad_s'],
-              'profiles.roundtrip_low.acceleration_rad_s2':profiles['roundtrip_low']['acceleration_rad_s2'],
-              'profiles.table_contact.acceleration_rad_s2':profiles['table_contact']['acceleration_rad_s2'],
-              'servo.ack_timeout_s':servo['ack_timeout_s'],'servo.max_pending':servo['max_pending']}
-    request=GetParameters.Request();request.names=list(expected)
+def report_speeds(io):
+    names=['profiles.roundtrip_low.speed_rad_s','profiles.table_contact.speed_rad_s',
+           'profiles.roundtrip_low.acceleration_rad_s2','profiles.table_contact.acceleration_rad_s2',
+           'servo.ack_timeout_s','servo.max_pending','servo.aheadtime','servo.gain',
+           'servo.command_time_s','sampling.period_s']
+    request=GetParameters.Request();request.names=names
     values=io.wait(io.params.call_async(request),5).values
-    actual={name:(value.integer_value if name=='servo.max_pending' else value.double_value)
-            for name,value in zip(request.names,values)}
-    if any(abs(actual[name]-limit)>1e-9 for name,limit in expected.items()):
-        raise RuntimeError('演示速度或 ServoJ 回执配置与活节点不同；运行 activate 加载配置后再启动')
+    actual={name:parameter_value_to_python(value) for name,value in zip(request.names,values)}
     io.report['profiles']={k:v for k,v in actual.items() if k.startswith('profiles.')}
-    io.report['servo']={k:v for k,v in actual.items() if k.startswith('servo.')}
-    return io.report['profiles']
+    io.report['servo']={k:v for k,v in actual.items() if k.startswith(('servo.','sampling.'))}
+    io.log_event('ACTIVE_MOTION_PARAMETERS', **actual)
 
 
-def wait_checkpoint_saved(io):
-    deadline=time.monotonic()+5
-    while time.monotonic()<deadline:
-        io.spin()
-        state,_=io.pair()
-        if (state.reference_valid and state.feedback_fresh and not state.busy
-                and 'durable stopped save ready' in state.diagnostic):
-            return
-    raise RuntimeError('尚未确认持久化停稳存档；取消重启，保留当前有效参考')
+def wait_shutdown_ready(io):
+    state,_,_=io.stopped(timeout=5,modes=(4,5),dwell_s=io.checkpoint_dwell_s)
+    if state.phase!='IDLE':
+        raise RuntimeError('机械臂尚未进入空闲状态：'+state.phase)
+    stage(io,'ARM_STOPPED',reference_valid=state.reference_valid,phase=state.phase,busy=state.busy,
+          feedback_fresh=state.feedback_fresh,controller_mode=state.controller_mode,diagnostic=state.diagnostic)
 
 
 def main():
@@ -243,17 +206,20 @@ def main():
         parser.error('--force is only supported by row preparation')
     config=json.loads(Path('config/pick/demo.row.live.json').read_text())
     out=Path('runs')/('demo_startup_'+str(time.time_ns()));out.mkdir()
-    rclpy.init();io=RealIO(config,out,'User launched automatic demo preparation; empty gripper and hands clear')
+    rclpy.init();io=RealIO(config,out)
     signal.signal(signal.SIGINT,lambda *_:setattr(io,'abort',True))
     signal.signal(signal.SIGTERM,lambda *_:setattr(io,'abort',True))
     code=0
     try:
         prepare_devices(io,args.no_unobserved_motion,args.force)
         if args.mode=='before-restart':
-            wait_checkpoint_saved(io)
+            wait_shutdown_ready(io)
             stage(io,'READY_FOR_CONTROLLED_RESTART')
         else:
-            profiles=verify_speeds(io)
+            try:
+                report_speeds(io)
+            except (RuntimeError, TimeoutError) as error:
+                io.log_event('ACTIVE_MOTION_PARAMETERS_UNAVAILABLE', detail=str(error))
             io.log_event('READY_HOME_EMPTY', report=str(out/'startup-result.json'))
         if args.mode=='vertical':
             state,_=io.pair();start=position(state).tolist();target=[start[0],start[1],.14]

@@ -4,7 +4,7 @@
 启动时显式 `approach_clearance_m=0`、`testing.home_roundtrip_precheck=true`，因此给定坐标就是
 实际 TCP 终点。没有抓取、夹爪、下潜、撤离或额外朝向动作。消息、话题和 action/service 格式不变。
 
-正式 Home 源为 `config/arm/home.yaml`。现有往返工具仍读取包内旧镜像，适配根配置后才能使用当前工程。朝向固定为正式 Home 的标称 TCP 朝向。
+正式 Home 源为 `config/arm/home.yaml`。往返工具从根配置读取并加载正式目标。朝向固定为正式 Home 的标称 TCP 朝向。
 节点对每个 IK 候选用同一个复制的扭转历史检查去程和预计目标→正式 Home 返程；只有两段通过
 才允许去程。真实返程仍是独立 HOME action，按最新反馈重新检查、执行和确认。
 

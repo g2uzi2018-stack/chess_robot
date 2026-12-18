@@ -5,4 +5,4 @@ arm/twist_reference.yaml：扭转历史基准；更新日常 Home 不修改此�
 arm/ 下其他配置按具体任务选择；节点默认参数和几何模型见 src/chess_robot_arm/config/README.txt。
 pick/、scan/：抓放和扫描任务配置，使用入口见根 README.md。
 
-旧 Home 采集应用、验证和存档启动工具仍依赖镜像及 taught 字段，当前根配置须通过普通 launch 安装或直接参数加载使用。
+Home 采集 --apply 原子替换根 Home，采集来源和旧目标备份保存在本次 runs 目录；存档启动工具直接加载根 Home 和历史基准。

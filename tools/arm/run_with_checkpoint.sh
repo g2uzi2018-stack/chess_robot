@@ -7,7 +7,6 @@ if [ -f "$root/.runtime/arm-install-prefix" ]; then
   IFS= read -r prefix < "$root/.runtime/arm-install-prefix"
 fi
 test -f "$root/.runtime/arm.yaml" || { printf '%s\n' 'Missing installation configuration: .runtime/arm.yaml' >&2; exit 1; }
-python3 "$root/tools/arm/validate_home.py" --root "$root"
 source /opt/ros/humble/setup.bash
 source "$prefix/setup.bash"
 export ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-90}"

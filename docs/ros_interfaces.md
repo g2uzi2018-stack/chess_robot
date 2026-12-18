@@ -75,11 +75,11 @@ vision 负责采集、校正和数据发布，不保存采样文件。preview �
 | `/pose/xiangqi/observation/snapshot` | Topic / String JSON | scene → tracking_preview、消费者 | 窗口满足现行 Policy 后的快照；可靠、TRANSIENT_LOCAL depth=1 |
 | `/scan/xiangqi/status`、`/scan/xiangqi/result` | Topic / String JSON | scan_controller → 诊断/调用方 | 当前阶段和结果文件，可靠、TRANSIENT_LOCAL depth=1 |
 | `/pick_stack/status`、`/pick_stack/confirmation_request` | Topic / String JSON | 抓放主控 → 交互客户端 | 任务状态及当前人工确认请求；可靠、TRANSIENT_LOCAL depth=1 |
-| `/pick_stack/confirmation` | Topic / String JSON | 交互客户端 → 抓放主控 | 按本次请求标识回应，不能重放历史回答 |
+| `/pick_stack/confirmation` | Topic / String JSON | 交互客户端 → 抓放主控 | 按本次 task_id、request_id、kind、layer 回应 decision=confirmed，不能重放历史回答 |
 | `/chess_robot_handeye/abort` | Service / std_srvs/srv/Trigger | handeye → 操作者调用 | 请求终止；响应不证明实体已停止 |
 
 稳定窗口和快照规则见 [stable_observation.py](../src/chess_robot_perception/chess_robot_perception/stable_observation.py) 及 [观察说明](vision/stable-observation.md)。
-扫描按所选 config/scan JSON 的观察点、确认和截止条件采样；抓放按 config/pick JSON 调度，实际 arm/夹爪动作通过公开 Action。
+扫描按所选 config/scan JSON 的观察点、确认和截止条件采样；任务读取驱动停稳容差，连续停稳后采图，短时反馈抖动清零计时与当前窗口；抓放按 config/pick JSON 调度，实际 arm/夹爪动作通过公开 Action。
 手眼的 Topic 和 Action 名通过 handeye 配置指定，abort 使用私有名 ~/abort，随节点实例名称变化。
 
 运行日志的位置、统计周期和异常汇总见 [日志说明](operations/logging.md)。日志输出调整不改变本页 Topic、消息、QoS 或业务处理频率。
