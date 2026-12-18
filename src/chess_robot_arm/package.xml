@@ -21,7 +21,7 @@
   <!-- 核心库所需的运动模型、几何计算和存档支持；系统库名称使用 rosdep 键。 -->
   <depend>chess_robot_twist</depend>
   <depend>eigen</depend>
-  <depend>fcl</depend>
+  <depend>libfcl-dev</depend>
   <depend>yaml-cpp</depend>
   <depend>libssl-dev</depend>
 
