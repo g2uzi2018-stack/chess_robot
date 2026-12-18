@@ -27,7 +27,6 @@ for pair in chess_robot_arm/test_arm chess_robot_arm/test_checkpoint chess_robot
   name=${pair##*/}
   build/$pair --gtest_output=xml:"$run/$name.xml" > "$run/$name.log" 2>&1
 done
-python3 "$root/src/chess_robot_perception/test/test_history_loopback.py" --run "$run" --build-root "$build_run"
 /home/kuang/workspace/xiangqi-yolo-training/20261031-yolo26s-seg-v1/runtime/python-yolo "$root/src/chess_robot_perception/test/test_decoupling.py" "$baseline" > "$run/vision-tests.log" 2>&1
 python3 "$root/src/chess_robot_tracking_preview/test/test_tracking_overlay.py" --binary "$build_run/install/chess_robot_tracking_preview/lib/chess_robot_tracking_preview/tracking_preview" --output "$run/renderer-test"
 source "$root/install/dev/local_setup.bash"

@@ -6,6 +6,8 @@ import cv2, numpy as np
 ROOT=Path(os.environ.get('CHESS_ROBOT_ROOT','/home/kuang/workspace/chess_robot'))
 CALIB=ROOT/'data/handeye/flange_T_camera.yaml'
 URDF=ROOT/'src/chess_robot_description/urdf/nova5_with_ag95.urdf'
+# 未设置 XIANGQI_MODEL_ARTIFACT 时使用现场训练目录的默认权重。
+DEFAULT_MODEL=Path('/home/kuang/workspace/xiangqi-yolo-training/20261031-yolo26s-seg-v1/runs/train/weights/best.pt')
 
 def iou(a,b):
     lo=np.maximum(a[:2],b[:2]); hi=np.minimum(a[2:],b[2:]); inter=np.maximum(hi-lo,0).prod()
@@ -58,7 +60,7 @@ class Experiment:
         import torch,ultralytics
         from ultralytics import YOLO
         torch.set_num_threads(2); cv2.setNumThreads(1 if geometry_only else 4)
-        model_path = Path(os.environ['XIANGQI_MODEL_ARTIFACT'])
+        model_path = Path(os.environ.get('XIANGQI_MODEL_ARTIFACT', str(DEFAULT_MODEL)))
         if model_path.suffix not in ('.pt','.engine'):raise ValueError('Only PT and TensorRT artifacts are supported')
         self.inference_backend='tensorrt' if model_path.suffix=='.engine' else 'pytorch'
         artifact_sha=hashlib.sha256(model_path.read_bytes()).hexdigest()

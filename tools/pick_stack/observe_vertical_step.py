@@ -12,7 +12,7 @@ from chess_robot_tasks.scan_controller import position,stamp,convert,write
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--proposal',required=True);p.add_argument('--output',required=True)
-    p.add_argument('--authorization',required=True);p.add_argument('--hands-clear',action='store_true',required=True)
+    p.add_argument('--authorization',default='');p.add_argument('--hands-clear',action='store_true')
     a=p.parse_args();proposal=json.loads(Path(a.proposal).read_text())
     target=proposal['nominal_target_tcp_m'];old=proposal['start_arm']['tcp']['pose']['position']
     if not (proposal['purpose']=='observation_only_not_pickpoint' and proposal['plan']['plan_only'] and

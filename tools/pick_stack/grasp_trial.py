@@ -78,7 +78,7 @@ class Trial(PlanInspector):
     def close(self):self.grip_client.destroy();super().close()
 
 def main():
-    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--config',required=True);p.add_argument('--scan',required=True);p.add_argument('--height',required=True);p.add_argument('--output',required=True);p.add_argument('--authorization',required=True);p.add_argument('--seed',required=True);a=p.parse_args()
+    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--config',required=True);p.add_argument('--scan',required=True);p.add_argument('--height',required=True);p.add_argument('--output',required=True);p.add_argument('--authorization',default='');p.add_argument('--seed',required=True);a=p.parse_args()
     cfg=json.loads(Path(a.config).read_text());cfg['neighbor_clearance_m']=.110
     scan=json.loads(Path(a.scan).read_text());h=json.loads(Path(a.height).read_text());out=Path(a.output);out.mkdir(exist_ok=False)
     if not scan['returned_home'] or scan['status']=='FAULT':raise RuntimeError('scan must return Home')

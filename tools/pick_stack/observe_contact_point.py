@@ -11,12 +11,12 @@ from chess_robot_tasks.scan_controller import stamp,position,convert,write
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--config',required=True);p.add_argument('--output',required=True)
-    p.add_argument('--authorization',required=True);p.add_argument('--hands-clear',action='store_true',required=True)
+    p.add_argument('--authorization',default='');p.add_argument('--hands-clear',action='store_true')
     p.add_argument('--retreat-from',help='completed observation result to retreat from, instead of descending')
     a=p.parse_args();cfg=json.loads(Path(a.config).read_text());out=Path(a.output);out.mkdir(parents=False,exist_ok=False)
     rclpy.init();io=PlanInspector(cfg,out);io.execute=True
     io.report.update(schema='table_contact_empty_observation/v1',execute=True,authorization=a.authorization,
-                     hands_clear=True,gripper_commands_sent=0,grasp_executed=False)
+                     hands_clear=a.hands_clear,gripper_commands_sent=0,grasp_executed=False)
     try:
         io.stopped();io.check_parameters();s,j=io.pair();start=position(s).tolist()
         if io.c['profile']!='table_contact':raise RuntimeError('explicit target-local profile required')

@@ -2099,7 +2099,7 @@ def observe_centers(config,scan,out,limit=32):
                              search_seed=seed['scan_target_id'],reference_center_m=seed['base_surface_center_m'],
                              actual_tcp=actual,requirements='observe laser spot offset from piece center; record offset or stop; hands clear before next')
             io.report['observations'].append(dict(index=index,search_seed=seed['scan_target_id'],
-                reference_target=seed,reference_kind='frozen_new_scan_center',actual_tcp=actual,operator_observation=reply['observation']))
+                reference_target=seed,reference_kind='frozen_new_scan_center',actual_tcp=actual,operator_observation=reply.get('observation','')))
             write(out/'center-observations.json',io.report['observations'])
         io.stopped()
         io.report['status']='COMPLETE_HOLD'

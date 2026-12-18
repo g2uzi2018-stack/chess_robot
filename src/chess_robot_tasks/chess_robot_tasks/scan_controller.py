@@ -441,8 +441,12 @@ class Controller:
                         if identity is None:
                             identity=ident
                             source_generation=g[1:]
-                        if g!=generation or ident!=identity or g[1:]!=source_generation:
+                        if ident!=identity or g[1:]!=source_generation:
                             raise RuntimeError('scene epoch/configuration changed within view')
+                        if g!=generation:
+                            # 停稳区间重新开始：丢弃本窗口已收帧，按新区间重新累计，沿用原截止时间。
+                            generation=g;frames=[];frame_current=False
+                            confirmation=ViewTargetConfirmation(self.c.get('min_confirmed_target_frames',3),self.c.get('confirmed_target_hold_s',1.) if require_targets else 0.)
                         frames.append(r);stream.write(json.dumps(r,ensure_ascii=False)+'\n');confirmation.observe(r,time.monotonic());frame_current=True
                     else:
                         rejected[reason]=rejected.get(reason,0)+1;confirmation.reject('scene frame rejected: '+reason);frame_current=False

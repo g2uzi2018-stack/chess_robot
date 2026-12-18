@@ -9,7 +9,7 @@
 它们会启动节点，使用前核对当前是否已有同名实例；开发构建本身不会启动它们。
 
 Python 推理使用已有外部 `python-yolo` 运行器，`XIANGQI_PYTHON` 可指定同依赖的解释器。
-使用 `XIANGQI_MODEL_ARTIFACT` 指定可加载的 .pt 权重或 .engine；lite 模式另用 `XIANGQI_CANDIDATE_ARTIFACT` 指定候选 engine。开发组合入口从 config/pick/dev_site.yaml 设置这些环境变量。模型和配置在启动时加载，摘要用于记录运行身份。
+使用 `XIANGQI_MODEL_ARTIFACT` 指定可加载的 .pt 权重或 .engine（未设置时用现场训练目录 runs/train/weights/best.pt）；lite 模式另用 `XIANGQI_CANDIDATE_ARTIFACT` 指定候选 engine。开发组合入口从 config/pick/dev_site.yaml 设置这些环境变量。模型和配置在启动时加载，摘要用于记录运行身份。
 `CHESS_ROBOT_ROOT` 选择工作区；默认标定为 `data/handeye/flange_T_camera.yaml`。
 `XIANGQI_RUN_DIR` 指定本轮测量资料；脚本默认创建带时间的 runs 目录。
 

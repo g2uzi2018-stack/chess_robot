@@ -11,7 +11,7 @@
 | 工作空间离线分析 | `bash tools/analysis/run_workspace_study.sh runs/<批次>` | [分析用法和依赖](../docs/operations/workspace-analysis.md) |
 | 业务运动分析 | `tools/analysis/business_node_acceptance.py` | [操作边界](../docs/operations/arm-business-acceptance.md)，不是纯离线工具 |
 | 机械臂有限往返 | `tools/testing/arm_roundtrip.py` | [往返操作](../docs/operations/arm-roundtrip.md)，连接真实设备的模式需核对现场 |
-| 既有回环验证 | `tools/testing/arm_ros_integration.py`、`gripper_ros_integration.py` | 使用各脚本的 localhost 夹具；不把实体节点作为夹具，不运行冒烟测试 |
+| 既有回环验证 | `gripper_ros_integration.py` | 使用各脚本的 localhost 夹具；不把实体节点作为夹具，不运行冒烟测试 |
 | 模型训练与评估 | `tools/training/xiangqi_piece/` | [训练说明](../docs/vision/training.md) |
 | 视觉离线分析与引擎生成 | `tools/vision/` | 使用对应脚本的 `--help`；历史对比需匹配原采集资料 |
 | 夹取几何和标定辅助 | `tools/pick_stack/geometry_bounds.py`、`observe_contact_point.py`、`observe_vertical_step.py`、`grasp_trial.py` | 后三项可能发起实体动作；常规扫描和抓放业务见下方源码入口 |

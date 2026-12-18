@@ -75,7 +75,7 @@ ros2 run chess_robot_arm arm_node --ros-args \
 ```
 
 这两份模板默认 hardware.enable=false；执行需要 hardware.enable=true、执行后端和已加载的几何模型。
-现有现场恢复脚本 `tools/arm/run_with_checkpoint.sh` 按 `.runtime/arm.yaml` → 根 Home → 根历史参考加载，但其旧验证器仍依赖源码镜像和 taught 字段，适配后才能使用当前根配置；开发 launch 直接加载安装后的配置。
+现场恢复脚本 `tools/arm/run_with_checkpoint.sh` 按 `.runtime/arm.yaml` → 根 Home → 根历史参考加载；开发 launch 直接加载安装后的配置。
 
 日常 Home 是返回目标，历史参考是线缆扭转计算的基准，两者不能互相替代。
 根 Home 和历史参考直接安装到包配置目录，字段说明与修改入口见 [config/README.txt](config/README.txt)。
@@ -109,7 +109,7 @@ ros2 run chess_robot_arm arm_node --ros-args \
 
 - `checkpoint.file` 非空时保存完整线缆历史，默认停稳 1 秒、静止周期 10 秒。
   运动前先写旧档不可恢复标记；空闲时 mode 7 或实测关节偏离上次干净存档超过 checkpoint.endpoint_tolerance_rad 也标记。停稳后再保存，坏档、脏档或语义不匹配时拒绝恢复。
-- 历史恢复要求真实确认未发生遗漏运动，并核对模型、工具、控制器、关节和历史端点。
+- 历史恢复要求真实确认未发生遗漏运动，并核对存档校验和、历史基准相位与当前模型一致、实测关节与历史端点一致（不绑定 URDF 文件字节、控制器地址或固件串）。
   日常 Home 到位不代表线缆已解绕，不能借初始化接口清零。
   可选恢复后使能的结果单独报告；历史有效不等于已经使能。
 - `audit.directory` 非空时异步记录命令和原始反馈；默认每流单文件 64 MiB、共 16 文件。

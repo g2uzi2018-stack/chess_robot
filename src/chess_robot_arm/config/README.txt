@@ -19,7 +19,7 @@ Home 与历史参考
 - 根 config/arm/twist_reference.yaml：线缆历史参考，构建时安装到本包 config/。
   reference.joint_positions_rad：历史几何基准，按 joint1～joint6，单位 rad。
   改日常 Home 不应改变此基准，也不会把已积累的线缆扭转清零。
-- 旧维护工具仍读取包内 Home 镜像及 taught 字段，须适配根配置后再使用其应用、验证与启动入口。
+- 根 config/arm/home.yaml 是唯一日常 Home 来源，维护工具采集应用时直接原子替换该文件。
 
 几何数据文件
 - nova5_ag95_geometry.yaml：默认几何检查数据，包含机械臂和末端附件的 8 组凸包。
