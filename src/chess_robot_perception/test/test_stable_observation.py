@@ -1,7 +1,7 @@
-import copy,json,struct,tempfile,unittest
+import copy,json,tempfile,unittest
 from pathlib import Path
 import numpy as np
-from chess_robot_perception.stable_observation import FeedbackWindow,StableObservation,Policy,AuditEpoch,observation_roi
+from chess_robot_perception.stable_observation import FeedbackWindow,StableObservation,Policy,observation_roi
 from chess_robot_perception.piece_tracker import PieceTracker
 
 T=100_000_000_000
@@ -29,7 +29,7 @@ class StableTests(unittest.TestCase):
         self.assertEqual(s.state,'locked');return s
 
     def test_20hz_feedback_30hz_images_reuses_measured_state(self):
-        f=FeedbackWindow();used=[]
+        f=FeedbackWindow(stationary_rad_s=.01);used=[]
         for i in range(121):
             t=T+round(i*1e9/30)
             for k in range(81):
@@ -40,7 +40,7 @@ class StableTests(unittest.TestCase):
         self.assertLess(len(set(used)),len(used))
 
     def test_duplicate_reorder_does_not_refresh_or_clear_ids(self):
-        f=FeedbackWindow()
+        f=FeedbackWindow(stationary_rad_s=.01)
         for i in range(20):f.ingest(T+i*50_000_000,arm(),joint(),T+i*50_000_000,'one')
         g=f.generation;last=f.last
         f.ingest(last-50_000_000,arm(),joint(),last,'one')
@@ -48,12 +48,12 @@ class StableTests(unittest.TestCase):
         for i in range(10):f.ingest(last,arm(),joint(),last+100_000_000,'one')
         self.assertFalse(f.at(last+250_000_000,last+250_000_000)['ok'])
         f.ingest(last+300_000_000,arm(),joint(),last+300_000_000,'one')
-        self.assertEqual(f.generation,g);self.assertEqual(f.retire_serial,0)
+        self.assertEqual(f.generation,g+1);self.assertEqual(f.retire_serial,0)
         for i in range(1,15):f.ingest(last+300_000_000+i*50_000_000,arm(),joint(),last+300_000_000+i*50_000_000,'one')
         self.assertTrue(f.at(f.last,f.last)['ok'])
 
     def test_processing_delay_and_delayed_callbacks_do_not_fake_motion(self):
-        f=FeedbackWindow()
+        f=FeedbackWindow(stationary_rad_s=.01)
         for i in range(30):f.ingest(T+i*50_000_000,arm(),joint(),T+i*50_000_000,'one')
         self.assertTrue(f.at(f.last-150_000_000,f.last+100_000_000)['ok'])
         g=f.generation;retired=f.retire_serial
@@ -75,7 +75,7 @@ class StableTests(unittest.TestCase):
 
     def test_motion_epoch_and_long_outage_retire(self):
         for change in ('pose','epoch','long'):
-            f=FeedbackWindow()
+            f=FeedbackWindow(stationary_rad_s=.01)
             for i in range(20):f.ingest(T+i*50_000_000,arm(),joint(),T+i*50_000_000,'one')
             t=f.last+(3_000_000_000 if change=='long' else 50_000_000)
             f.ingest(t,arm(),joint(.01 if change=='pose' else 0),t,'two' if change=='epoch' else 'one')
@@ -166,21 +166,37 @@ class StableTests(unittest.TestCase):
         b=tracker.update(list(reversed(frame(5)['detections'])),T+166_666_667)
         self.assertEqual([d['track_id'] for d in b],list(reversed(ids)))
         self.assertEqual(len(tracker.tracks),4)
-
-    def test_passive_audit_epoch_duplicate_rotation_and_motion(self):
-        def raw(host,controller,q=0):
-            b=bytearray(1448);struct.pack_into('<q',b,0,host);struct.pack_into('<H',b,8,1440)
-            struct.pack_into('<Q',b,32,4);struct.pack_into('<Q',b,40,controller);struct.pack_into('<Q',b,56,0x0123456789ABCDEF)
-            struct.pack_into('<6d',b,440,*([q]*6));return b
+        # 写盘路径不可用时，内存轨迹继续关联并更新。
         with tempfile.TemporaryDirectory() as tmp:
-            p=Path(tmp)/'feedback.bin';p.write_bytes(raw(T,100));a=AuditEpoch(p)
-            self.assertTrue(a.poll(T));token=a.token
-            with p.open('ab') as f:f.write(raw(T+50_000_000,100))
-            self.assertFalse(a.poll(T+250_000_000));self.assertEqual(a.host,T)
-            p.rename(p.with_suffix('.old'));p.write_bytes(raw(T+300_000_000,1))
-            self.assertTrue(a.poll(T+300_000_000));self.assertNotEqual(a.token,token)
-            token=a.token
-            with p.open('ab') as f:f.write(raw(T+350_000_000,2,q=1))
-            self.assertFalse(a.poll(T+350_000_000));self.assertNotEqual(a.token,token);a.close()
+            tracker = PieceTracker(Path(tmp)/'missing'/'tracks.json')
+            first = tracker.update(frame(0)['detections'], T)
+            second = tracker.update(frame(1)['detections'], T+33_333_333)
+            self.assertEqual([d['track_id'] for d in first], [d['track_id'] for d in second])
+            self.assertEqual(len(tracker.tracks),4)
+
+    def test_reported_speed_restarts_only_stationary_interval(self):
+        f = FeedbackWindow()
+        f.ingest(T, arm(), joint(), T, 'one')
+        self.assertFalse(f.at(T, T)['ok'])
+        f.stationary_rad_s = .01
+        for i in range(1, 16):
+            t = T+i*50_000_000
+            # 相邻位置变化率高于旧门限，但上报速度与区间漂移均合格。
+            j = joint(.0003 if i % 2 else 0.)
+            j['velocity'][0] = .01
+            f.ingest(t, arm(), j, t, 'one')
+        self.assertTrue(f.at(t, t)['ok'])
+        generation = f.generation
+        t += 50_000_000
+        j['velocity'][0] = .0101
+        f.ingest(t, arm(), j, t, 'one')
+        self.assertFalse(f.at(t, t)['ok'])
+        self.assertEqual(f.retire_serial, 0)
+        for i in range(1, 14):
+            new_t = t+i*50_000_000
+            f.ingest(new_t, arm(), joint(), new_t, 'one')
+        self.assertTrue(f.at(new_t, new_t)['ok'])
+        self.assertEqual(f.generation, generation+1)
+        self.assertEqual(f.retire_serial, 0)
 
 if __name__=='__main__':unittest.main(verbosity=2)

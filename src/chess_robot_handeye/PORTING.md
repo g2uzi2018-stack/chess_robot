@@ -98,7 +98,7 @@ At runtime, provide a camera node or adapter that publishes the contract above.
    filesystem paths use this YAML's parent directory; URDF accepts `package://`.
    Output must be new and its parent must exist. No user/home path is required.
 3. Confirm board dimensions/pattern from measurement or manufacturer data and
-   observed IDs. Keep `execution.enabled=false`, `poses_confirmed=false` until
+   observed IDs. Keep `execution.enabled=false` until
    that scene's path and geometry have been checked. Populate new reachable
    training and held-out poses; vary at least two nonparallel rotation axes while
    respecting robot limits and visibility. Repeating nearly identical views

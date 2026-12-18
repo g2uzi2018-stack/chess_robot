@@ -21,8 +21,8 @@ public:
   Tcp(std::string ip, int port, int timeout) : ip_(std::move(ip)), port_(port), timeout_(timeout) {
     in_addr addr{};
     // 仅接受数字 IPv4、1～65535 端口和 10～1000 ms 超时。
-    if (inet_pton(AF_INET, ip_.c_str(), &addr) != 1 || port < 1 || port > 65535 || timeout < 10 || timeout > 1000)
-      throw std::invalid_argument("TCP requires numeric IPv4, port 1..65535, timeout_ms 10..1000");
+    if (inet_pton(AF_INET, ip_.c_str(), &addr) != 1 || port < 1 || port > 65535 || timeout <= 0)
+      throw std::invalid_argument("TCP requires numeric IPv4, port 1..65535, positive timeout_ms");
   }
 
   // 释放连接；关闭 TCP 不代表夹爪停止运动。

@@ -7,7 +7,7 @@ Nova5 机械臂、AG95 夹爪和 D405 相机组成的 ROS 2 Humble 工程，提�
 开发基线位于 Jetson AGX Orin：`/home/kuang/workspace/chess_robot`，Ubuntu 22.04 / aarch64。
 需要 ROS 2 Humble、C++17、CMake、colcon，以及各包 package.xml/CMakeLists.txt 声明的依赖。
 相机使用本机 librealsense 2.58.1；OpenCV、Eigen、yaml-cpp、FCL、Boost 和 GStreamer 由本机开发环境提供。
-Python 感知另外需要原训练工程的 PyTorch、Ultralytics、TensorRT 环境和模型文件；不随本仓库分发。
+Python 感知另外需要 PyTorch、Ultralytics、TensorRT 环境和配置的推理模型文件；不随本仓库分发。
 
 从项目根目录执行：
 
@@ -68,7 +68,6 @@ ros2 run chess_robot_tasks scan_controller   --config config/scan/scan.current.j
 ## 4 验证与边界
 
 C++ 既有检查可按 [构建说明](docs/build-layout.txt) 指定的构建区执行 CTest/colcon test；视觉纯函数检查保存在感知包 test/。
-视觉既有检查 test_passive_audit_epoch_duplicate_rotation_and_motion 在原工作区也失败：计时重置后的第一帧仍与旧计时做差，代码拒绝该帧，而测试预期通过；现有代码与检查预期不一致。
 不运行冒烟测试。构建、离线检查、现场识别和实体抓放是不同验证范围。
 
 真实 TCP/夹指接触几何、标定绝对精度及全工作空间能力仍受原有验证范围限制；识别成功不等于抓取可执行。

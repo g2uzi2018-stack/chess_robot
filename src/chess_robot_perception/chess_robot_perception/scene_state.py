@@ -32,7 +32,6 @@ class SceneState:
         self.packet_rejections = Counter()
         self.source_identity = None
         self.source_configuration_fault = False
-        self.configuration_fault = False
 
     def _retire(self, reason):
         self.tracker.tracks.clear()
@@ -49,25 +48,21 @@ class SceneState:
         return bool(self.last_measurement and self.last_measurement.get('detection_valid')
                     and 0 <= (now-self.last_measurement['stamp_ns'])*1e-9 <= .5)
 
-    def trusted(self, now, feedback, raw_good, audit_token):
-        return self.trust_reason(now,feedback,raw_good,audit_token) is None
+    def trusted(self, now, feedback, raw_good):
+        return self.trust_reason(now,feedback,raw_good) is None
 
-    def trust_reason(self, now, feedback, raw_good, audit_token, audit_evidence=None):
+    def trust_reason(self, now, feedback, raw_good):
         held = feedback.at(now, now)
-        if self.configuration_fault:return 'on-disk scene configuration changed; scene restart required'
-        if self.source_configuration_fault:return 'perception configuration changed; perception restart required'
-        if not raw_good:return (audit_evidence or {}).get('reason','passive controller audit unqualified')
+        if self.source_configuration_fault:return 'source camera intrinsics or frame changed; waiting for new source epoch'
         if not held['ok']:return held['reason']
-        if audit_token!=feedback.epoch:return 'passive controller audit and feedback epoch mismatch'
+        if not raw_good:return 'measured feedback unqualified'
         return None
 
-    def tick(self, now, feedback, raw_good, audit_token):
-        good = self.trusted(now, feedback, raw_good, audit_token) and self.source_fresh(now)
-        self.observation.tick(now, good, feedback.generation, audit_token)
-        if self.configuration_fault:
-            self.observation.invalidate('on-disk scene configuration changed; scene restart required')
-        elif self.source_configuration_fault:
-            self.observation.invalidate('perception configuration changed; perception restart required')
+    def tick(self, now, feedback, raw_good, epoch):
+        good = self.trusted(now, feedback, raw_good) and self.source_fresh(now)
+        self.observation.tick(now, good, feedback.generation, epoch)
+        if self.source_configuration_fault:
+            self.observation.invalidate('source camera intrinsics or frame changed; waiting for new source epoch')
         return good
 
     def reject_packet(self, reason, now):
@@ -88,34 +83,32 @@ class SceneState:
                       scene_packet_rejections=dict(self.packet_rejections))
         return record
 
-    def process(self, packet, now, feedback, raw_good, audit_token, audit_evidence=None):
+    def process(self, packet, now, feedback, raw_good, epoch):
         changed = self.guard.accept(packet, now)
         if changed:
             self._retire('perception source/camera epoch changed')
             self.source_identity = None
             self.source_configuration_fault = False
         if packet['detection_valid']:
-            signature = json.dumps(dict(identity=packet.get('identity'), K=packet.get('source_K'),
+            signature = json.dumps(dict(frame=packet.get('camera_frame_id'), K=packet.get('source_K'),
                                         image_size=packet.get('image_size')), sort_keys=True, allow_nan=False)
             if self.source_identity is None:
                 self.source_identity = signature
             elif self.source_identity != signature:
                 self.source_configuration_fault = True
-        if not packet['configuration_valid']:
-            self.source_configuration_fault = True
         self.last_measurement = copy.deepcopy(packet)
-        safe = self.tick(now, feedback, raw_good, audit_token)
+        safe = self.tick(now, feedback, raw_good, epoch)
         t = packet['stamp_ns']
         check = feedback.at(t, now)
         safe = bool(safe and check['ok'])
         geometry_start = time.monotonic()
-        trust_reason=self.trust_reason(now,feedback,raw_good,audit_token,audit_evidence)
+        trust_reason=self.trust_reason(now,feedback,raw_good)
         metadata = dict(base_eligible=safe,
                         base_reason=check['reason'] if not check['ok'] else
                         (trust_reason or 'camera measurement unavailable or expired'))
         if safe:
             row = check['row']
-            metadata.update(arm=row['arm'], joint=row['joint'], joint_age_s=(t-row['t'])*1e-9)
+            metadata.update(arm=row['arm'], joint=row['joint'], joint_age_s=(t-row['t'])*1e-9, stationary_rad_s=feedback.stationary_rad_s)
         transform, error, reason = self.base.base_transform(metadata)
         base_valid = bool(transform is not None and packet['detection_valid'])
         record = copy.deepcopy(packet)
@@ -123,7 +116,7 @@ class SceneState:
                       base_transform_valid=base_valid, base_transform_reason=reason, fk_tcp_error_m=error,
                       source_joint_position_rad=metadata.get('joint', {}).get('position', []),
                       source_joint_names=metadata.get('joint', {}).get('name', []))
-        record['feedback_qualification']=dict(audit=audit_evidence,current_reason=trust_reason,
+        record['feedback_qualification']=dict(current_reason=trust_reason,
                                               image_reason=check['reason'])
         record['identity'] = dict(packet.get('identity') or {}, **self.base.identity)
         for d in record['detections']:
@@ -156,7 +149,7 @@ class SceneState:
             self.rejects[reason] += 1
         tracking_ms = (time.monotonic()-tracking_start)*1000
         record.update(track_namespace=self.session, feedback_stamp_ns=check['feedback_stamp_ns'],
-                      controller_epoch=audit_token, stationary_generation=feedback.generation,
+                      controller_epoch=epoch, stationary_generation=feedback.generation,
                       observation_frame_index=packet['sequence'], tracker_state='retired' if retire or changed else
                       ('observed' if base_valid else 'suspended'), base_rejection_counts=dict(self.rejects),
                       scene_packet_rejections=dict(self.packet_rejections), tracking_ms=tracking_ms)
@@ -172,21 +165,21 @@ class SceneState:
         if not packet['detection_valid']:
             # Invalid camera routing events must pause current qualification,
             # not replace the accepted model/intrinsic fingerprint with nulls.
-            self.observation.tick(now, False, feedback.generation, audit_token)
+            self.observation.tick(now, False, feedback.generation, epoch)
         elif scene_complete:
-            self.observation.observe(record, now, observation_trusted, feedback.generation, audit_token)
+            self.observation.observe(record, now, observation_trusted, feedback.generation, epoch)
         else:
             # observe() must still see this frame to pause current eligibility,
             # count independent-frame gaps and revoke after repeated mismatch.
-            self.observation.observe(record, now, False, feedback.generation, audit_token)
+            self.observation.observe(record, now, False, feedback.generation, epoch)
             # A semantic/coverage gap cannot be averaged into a partial scene.
             # Pure geometry rejection retains the established gap/fraction
             # policy: skip this frame without requiring 60 consecutive passes.
             if not semantic_complete:
                 self.observation.frames.clear()
             self.observation.reason = 'full-scene ROI classification or geometry incomplete'
-        if self.configuration_fault or self.source_configuration_fault:
-            self.tick(now, feedback, raw_good, audit_token)
+        if self.source_configuration_fault:
+            self.tick(now, feedback, raw_good, epoch)
         record['observation'] = self.observation.status(now)
         usable = [d['box_xyxy'] for d in record['detections'] if d.get('camera_complete_center_target')]
         if usable:
@@ -215,7 +208,7 @@ class SceneState:
         roi_fresh = bool(origin and origin['source_epoch'] == p['source_epoch']
                          and 0 <= (now-origin['stamp_ns'])*1e-9 <= .5)
         full = bool(self.observation.requested or self.roi is None or not roi_fresh or
-                    self.configuration_fault or self.source_configuration_fault)
+                    self.source_configuration_fault)
         origin = p if full else origin
         return dict(schema=HINT_SCHEMA, source_epoch=p['source_epoch'], based_on_sequence=origin['sequence'],
                     based_on_stamp_ns=origin['stamp_ns'], issued_ns=now, full_image=full,

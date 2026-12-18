@@ -4,9 +4,6 @@ from pathlib import Path
 import cv2, numpy as np
 
 ROOT=Path(os.environ.get('CHESS_ROBOT_ROOT','/home/kuang/workspace/chess_robot'))
-TRAIN=Path('/home/kuang/workspace/xiangqi-yolo-training/20261031-yolo26s-seg-v1')
-WEIGHTS=TRAIN/'runs/train/weights/best.pt'
-MODEL_ARTIFACT=Path(os.environ.get('XIANGQI_MODEL_ARTIFACT',str(WEIGHTS)))
 CALIB=ROOT/'data/handeye/flange_T_camera.yaml'
 URDF=ROOT/'src/chess_robot_description/urdf/nova5_with_ag95.urdf'
 
@@ -61,21 +58,17 @@ class Experiment:
         import torch,ultralytics
         from ultralytics import YOLO
         torch.set_num_threads(2); cv2.setNumThreads(1 if geometry_only else 4)
-        if MODEL_ARTIFACT.suffix not in ('.pt','.engine'):raise ValueError('Only PT and TensorRT artifacts are supported')
-        self.inference_backend='tensorrt' if MODEL_ARTIFACT.suffix=='.engine' else 'pytorch'
-        artifact_sha=hashlib.sha256(MODEL_ARTIFACT.read_bytes()).hexdigest()
-        expected=os.environ.get('XIANGQI_MODEL_ARTIFACT_SHA256')
-        if expected and artifact_sha!=expected:raise ValueError('Inference artifact SHA256 mismatch')
-        source_sha=hashlib.sha256(WEIGHTS.read_bytes()).hexdigest()
-        expected_source=os.environ.get('XIANGQI_SOURCE_WEIGHTS_SHA256')
-        if expected_source and source_sha!=expected_source:raise ValueError('Source weights changed; rebuild/validate the engine')
+        model_path = Path(os.environ['XIANGQI_MODEL_ARTIFACT'])
+        if model_path.suffix not in ('.pt','.engine'):raise ValueError('Only PT and TensorRT artifacts are supported')
+        self.inference_backend='tensorrt' if model_path.suffix=='.engine' else 'pytorch'
+        artifact_sha=hashlib.sha256(model_path.read_bytes()).hexdigest()
         if self.inference_backend=='tensorrt':
             if half:raise ValueError('The deployed TensorRT policy requires FP32')
             torch.set_float32_matmul_precision('highest')
             torch.backends.cuda.matmul.allow_tf32=False
             torch.backends.cudnn.allow_tf32=False
         self.artifact_sha256=artifact_sha
-        self.model=None if geometry_only else YOLO(str(MODEL_ARTIFACT),task='segment')
+        self.model=None if geometry_only else YOLO(str(model_path),task='segment')
         if self.model is not None:assert self.model.task=='segment'
         self.imgsz=imgsz
         self.half=half
@@ -98,8 +91,6 @@ class Experiment:
         if self.candidate_mode=='lite':
             self.candidate_artifact=Path(os.environ['XIANGQI_CANDIDATE_ARTIFACT'])
             self.candidate_sha256=hashlib.sha256(self.candidate_artifact.read_bytes()).hexdigest()
-            if self.candidate_sha256!=os.environ['XIANGQI_CANDIDATE_ARTIFACT_SHA256']:
-                raise ValueError('Candidate engine SHA256 mismatch')
             if self.candidate_artifact.suffix!='.engine' or half:
                 raise ValueError('Lite candidate deployment requires the validated FP32 engine')
             self.candidate_conf=float(os.environ.get('XIANGQI_CANDIDATE_CONF','0.1'))
@@ -116,7 +107,7 @@ class Experiment:
             base=BaseGeometry()
             self.X,self.robot,self.fk=base.X,base.robot,base.fk
             self.base_model_reason=base.base_model_reason;base_identity=base.identity
-        self.identity=dict(weights=str(WEIGHTS),weights_sha256=source_sha,ultralytics=ultralytics.__version__,torch=torch.__version__,imgsz=imgsz,inference_backend=self.inference_backend,inference_artifact=str(MODEL_ARTIFACT),inference_artifact_sha256=self.artifact_sha256)
+        self.identity=dict(ultralytics=ultralytics.__version__,torch=torch.__version__,imgsz=imgsz,inference_backend=self.inference_backend,inference_artifact=str(model_path),inference_artifact_sha256=self.artifact_sha256)
         self.identity.update(base_identity)
         if self.candidate_mode=='lite':
             self.identity.update(candidate_mode='lite',candidate_artifact=str(self.candidate_artifact),

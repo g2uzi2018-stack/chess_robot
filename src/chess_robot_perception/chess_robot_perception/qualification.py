@@ -4,16 +4,16 @@ import math
 CAMERA_FRAME = 'd405_color_optical_frame'
 
 
-def measured_stopped(arm, joint, age_s):
+def measured_stopped(arm, joint, age_s, stationary_rad_s):
     names = joint.get('name', [])
     q, v = joint.get('position', []), joint.get('velocity', [])
-    return (0 <= age_s <= .2 and arm.get('feedback_fresh', False)
+    return (stationary_rad_s is not None and 0 <= age_s <= .2 and arm.get('feedback_fresh', False)
             and not arm.get('simulated', True) and not arm.get('busy', True)
             and arm.get('controller_mode') in (4, 5)
             and len(names) == len(set(names)) == len(q) == len(v)
             and all('joint'+str(i) in names for i in range(1, 7))
             and all(math.isfinite(x) for x in q+v)
-            and max(map(abs, v)) <= .002)
+            and max(map(abs, v)) <= stationary_rad_s)
 
 
 def revoke_base(record, reason):

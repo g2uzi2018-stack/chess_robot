@@ -1,5 +1,4 @@
 """Independent RGB-D measurement node. No arm messages, audit or task state."""
-import hashlib
 import json
 import os
 import signal
@@ -41,16 +40,12 @@ def image_qualified(image, depth, info, frame):
 
 
 def main():
-    depth_config_path=None
-    if os.environ.get('XIANGQI_CANDIDATE_MODE','yolo') == 'depth_shadow':
-        if not os.environ.get('XIANGQI_DEPTH_CONFIG'):
-            raise ValueError('depth_shadow requires XIANGQI_DEPTH_CONFIG')
-        depth_config_path=Path(os.environ['XIANGQI_DEPTH_CONFIG']).resolve()
     out = Path(os.environ.get('XIANGQI_RUN_DIR', str(Path(os.environ.get('CHESS_ROBOT_ROOT', '/home/kuang/workspace/chess_robot'))/'runs/vision')))
     out.mkdir(parents=True, exist_ok=True)
     rclpy.init()
     node = rclpy.create_node('xiangqi_perception')
     payload_fault = RepeatedFault(node.get_logger(), 'camera_payload_rejected')
+    latest_fault = RepeatedFault(node.get_logger(), 'perception_latest_write_failed')
     bridge = CvBridge()
     pipeline = Pipeline(camera_only=True)
     lease = BenchmarkLease()
@@ -65,9 +60,7 @@ def main():
     sequence = detection_count = count = 0
     rejects = Counter()
     running = True
-    config_check = written = 0
-    initial_identity = None
-    config_changed = False
+    written = 0
     begin = time.monotonic()
     qos = QoSProfile(depth=3, reliability=ReliabilityPolicy.BEST_EFFORT)
     publisher = node.create_publisher(String, MEASUREMENTS_TOPIC, qos)
@@ -105,19 +98,10 @@ def main():
     spin = SpinGuard(lambda: rclpy.spin(node))
 
     def publish(record, metadata):
-        nonlocal sequence, count, written, config_changed
+        nonlocal sequence, count, written
         now = node.get_clock().now().nanoseconds
-        if depth_config_path is not None and record.get('detection_valid'):
-            try:
-                loaded_sha=(record.get('identity') or {}).get('depth_config_sha256')
-                # Check the worker's loaded bytes as well as monitor history:
-                # a file change before the parent's first poll is still a
-                # configuration fault and cannot become its new baseline.
-                config_changed = config_changed or loaded_sha != hashlib.sha256(depth_config_path.read_bytes()).hexdigest()
-            except OSError:
-                config_changed=True
         try:
-            packet = camera_measurement(record, metadata, source_epoch, sequence, now, not config_changed)
+            packet = camera_measurement(record, metadata, source_epoch, sequence, now)
             wire = encode(packet)
         except (ContractError, ValueError, TypeError, OverflowError, RecursionError) as error:
             rejects['camera payload rejected'] += 1
@@ -132,11 +116,16 @@ def main():
             packet.update(published_frames=count, running_seconds=time.monotonic()-begin,
                           perception_rejection_counts=dict(rejects))
             tmp = out/'perception-latest.json.tmp'
-            tmp.write_text(json.dumps(packet, indent=2, allow_nan=False))
-            tmp.replace(out/'perception-latest.json')
+            try:
+                tmp.write_text(json.dumps(packet, indent=2, allow_nan=False))
+                tmp.replace(out/'perception-latest.json')
+            except (OSError, ValueError, TypeError) as error:
+                latest_fault.failure(str(error), str(out/'perception-latest.json'), 'measurement publication continues')
+            else:
+                latest_fault.recover()
             written = time.monotonic()
             node.get_logger().info('measurement_summary '+json.dumps(dict(
-                frames=count, source_epoch=source_epoch, configuration_valid=not config_changed,
+                frames=count, source_epoch=source_epoch, configuration_valid=True,
                 rejected_total=sum(rejects.values()), record=str(out/'perception-latest.json'))))
         return True
 
@@ -144,27 +133,6 @@ def main():
         while running and rclpy.ok():
             spin.ensure_alive()
             now = node.get_clock().now().nanoseconds
-            if time.monotonic()-config_check > 1:
-                from chess_robot_perception.recognize_tracked import WEIGHTS, MODEL_ARTIFACT
-                paths = [WEIGHTS, MODEL_ARTIFACT, Path(__file__), Path(__file__).with_name('recognize_tracked.py'),
-                         Path(__file__).with_name('shared_pipeline.py'), Path(__file__).with_name('measurement_contract.py'),
-                         Path(__file__).with_name('candidate_roi.py')]
-                if os.environ.get('XIANGQI_CANDIDATE_MODE')=='lite':
-                    paths.append(Path(os.environ['XIANGQI_CANDIDATE_ARTIFACT']))
-                    paths.append(Path(__file__).with_name('roi_batch.py'))
-                if depth_config_path is not None:
-                    paths.append(Path(__file__).with_name('depth_candidates.py'))
-                    paths.append(depth_config_path)
-                try:
-                    current = tuple((str(p), p.stat().st_mtime_ns, p.stat().st_size) for p in paths)
-                    if depth_config_path is not None:
-                        current += (('depth_config_sha256',hashlib.sha256(paths[-1].read_bytes()).hexdigest()),)
-                except OSError:
-                    current = ('configuration file missing',)
-                if initial_identity is None:
-                    initial_identity = current
-                config_changed = config_changed or current != initial_identity
-                config_check = time.monotonic()
             with lock:
                 latest_hint = hints.pop() if hints else None
                 hints.clear()

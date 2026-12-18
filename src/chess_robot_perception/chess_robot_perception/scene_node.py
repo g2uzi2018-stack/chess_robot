@@ -1,5 +1,6 @@
 """Scene/identity/observation ROS adapter. No image subscription, model or motion API."""
 import json
+import math
 import os
 import signal
 import threading
@@ -11,16 +12,18 @@ from pathlib import Path
 import rclpy
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from rosidl_runtime_py.convert import message_to_ordereddict as convert
+from rcl_interfaces.srv import GetParameters
+from rcl_interfaces.msg import ParameterType
 from sensor_msgs.msg import JointState
 from std_msgs.msg import String
 from chess_robot_interface.msg import ArmState
 
-from chess_robot_perception.base_geometry import BaseGeometry, CALIB, URDF
+from chess_robot_perception.base_geometry import BaseGeometry
 from chess_robot_perception.measurement_contract import ContractError, MAX_MESSAGE_BYTES, decode, decode_json, encode_json
 from chess_robot_perception.scene_state import SceneState
 from chess_robot_perception.spin_guard import SpinGuard
 from chess_robot_perception.log_events import RepeatedFault
-from chess_robot_perception.stable_observation import AuditEpoch, FeedbackWindow, Policy
+from chess_robot_perception.stable_observation import FeedbackWindow, Policy
 
 
 def stamp(message):
@@ -34,10 +37,11 @@ def main():
     policy_path = os.environ.get('XIANGQI_OBSERVATION_POLICY')
     policy = Policy(**json.loads(Path(policy_path).read_text())) if policy_path else Policy()
     feedback = FeedbackWindow(policy)
-    audit = AuditEpoch(os.environ.get('XIANGQI_FEEDBACK_AUDIT', '/home/kuang/workspace/chess_robot/.runtime/audit/feedback.bin'))
     rclpy.init()
     node = rclpy.create_node('xiangqi_scene')
     packet_fault = RepeatedFault(node.get_logger(), 'scene_measurement_rejected')
+    output_fault = RepeatedFault(node.get_logger(), 'scene_output_rejected')
+    latest_fault = RepeatedFault(node.get_logger(), 'scene_latest_write_failed')
     qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
     data_pub = node.create_publisher(String, '/pose/xiangqi/detections', 10)
     response_pub = node.create_publisher(String, '/pose/xiangqi/observation/response', 32)
@@ -45,19 +49,57 @@ def main():
     snapshot_pub = node.create_publisher(String, '/pose/xiangqi/observation/snapshot', qos)
     hint_pub = node.create_publisher(String, '/perception/xiangqi/roi_hint', 1)
 
+    # 参数服务未就绪时继续收图，取得驱动的 rad/s 容差后才开始停稳计时。
+    params = node.create_client(GetParameters, '/chess_robot_arm/get_parameters')
+    parameter_future = None
+
+    def read_stationary_threshold():
+        nonlocal parameter_future
+        if feedback.stationary_rad_s is not None:
+            return
+        if parameter_future is not None:
+            if not parameter_future.done():
+                return
+            try:
+                value = parameter_future.result().values[0]
+                if (value.type == ParameterType.PARAMETER_DOUBLE
+                        and math.isfinite(value.double_value) and value.double_value > 0):
+                    feedback.stationary_rad_s = value.double_value
+                    return
+            except Exception as error:
+                node.get_logger().warning(f'arm stationary parameter unavailable: {error}')
+            finally:
+                parameter_future = None
+        if params.service_is_ready():
+            try:
+                parameter_future = params.call_async(GetParameters.Request(names=['tolerances.stationary_rad_s']))
+            except Exception as error:
+                node.get_logger().warning(f'arm stationary parameter request failed: {error}')
+
+    node.create_timer(1.0, read_stationary_threshold)
+
     def save(event):
-        event_wire = encode_json(event)
-        with (out/'snapshot-audit.jsonl').open('a') as stream:
-            stream.write(event_wire+'\n')
-        if event['event'] == 'locked':
-            snapshot = event['snapshot']
-            snapshot_wire = encode_json(snapshot)
-            (out/('snapshot-'+snapshot['snapshot_id']+'.json')).write_text(snapshot_wire)
+        try:
+            event_wire = encode_json(event)
+            snapshot = event.get('snapshot')
+            snapshot_wire = encode_json(snapshot) if event['event'] == 'locked' else None
+        except ContractError as error:
+            node.get_logger().error(f'snapshot output JSON rejected: {error}')
+            return
+        if snapshot_wire is not None:
             snapshot_pub.publish(String(data=snapshot_wire))
+        try:
+            with (out/'snapshot-audit.jsonl').open('a') as stream:
+                stream.write(event_wire+'\n')
+            if snapshot_wire is not None:
+                (out/('snapshot-'+snapshot['snapshot_id']+'.json')).write_text(snapshot_wire)
+        except OSError as error:
+            node.get_logger().error(f'snapshot JSON write failed: {error}')
 
     from chess_robot_perception.piece_tracker import PieceTracker
     state = SceneState(policy=policy, base=BaseGeometry(),
-                       tracker=PieceTracker(out/('track-state-v2-'+session+'.json')), save=save, session=session)
+                       tracker=PieceTracker(out/('track-state-v2-'+session+'.json'), logger=node.get_logger()),
+                       save=save, session=session)
     lock = threading.RLock()
     cache = {k: {} for k in ('arm', 'joint')}
     pairs = deque(maxlen=512)
@@ -116,8 +158,7 @@ def main():
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
     spin = SpinGuard(lambda: rclpy.spin(node))
-    last_status = last_hint = written = config_check = 0
-    initial_identity = None
+    last_status = last_hint = written = 0
     stale_sent = False
     count = 0
     begin = time.monotonic()
@@ -129,18 +170,23 @@ def main():
         record['publish_latency_s'] = (now-record['stamp_ns'])*1e-9
         try:
             wire = encode_json(record, max_bytes=2*MAX_MESSAGE_BYTES)
-        except ContractError:
+        except ContractError as error:
             input_rejections['output measurement JSON rejected'] += 1
-            state.observation.invalidate('output measurement JSON rejected')
-            state.observation.requested = True
+            output_fault.failure(str(error), '/pose/xiangqi/detections', 'output discarded')
             return
+        output_fault.recover()
         data_pub.publish(String(data=wire))
         count += 1
         if time.monotonic()-written > 3:
             record.update(published_frames=count, running_seconds=time.monotonic()-begin)
             tmp = out/'live-latest.json.tmp'
-            tmp.write_text(json.dumps(record, indent=2, allow_nan=False))
-            tmp.replace(out/'live-latest.json')
+            try:
+                tmp.write_text(json.dumps(record, indent=2, allow_nan=False))
+                tmp.replace(out/'live-latest.json')
+            except (OSError, ValueError, TypeError) as error:
+                latest_fault.failure(str(error), str(out/'live-latest.json'), 'scene publication continues')
+            else:
+                latest_fault.recover()
             written = time.monotonic()
             node.get_logger().info('scene_summary '+json.dumps(dict(
                 frames=count, base_valid=record['base_transform_valid'],
@@ -151,7 +197,6 @@ def main():
         while running and rclpy.ok():
             spin.ensure_alive()
             now = node.get_clock().now().nanoseconds
-            audit.poll(now)
             with lock:
                 pending = list(pairs)
                 pairs.clear()
@@ -161,40 +206,23 @@ def main():
                 requests.clear()
                 dropped, measurement_dropped = overflow, measurement_overflow
                 overflow = measurement_overflow = False
-            # poll()/callbacks can acquire feedback after the loop-start clock
-            # read. Evaluate its unchanged host stamp against time after I/O.
+            # 回调可能在循环开始后收到反馈，使用取出队列后的时间核对原始时间戳。
             now = node.get_clock().now().nanoseconds
             if dropped:
-                feedback._break('feedback queue overflow', True)
+                node.get_logger().warning('feedback queue overflow; restarting stationary interval')
+                feedback._break('feedback queue overflow')
             for t, arm, joint in sorted(pending, key=lambda row: row[0]):
-                if audit.controller is not None and t >= audit.epoch_start_ns:
-                    feedback.ingest(t, arm, joint, now, audit.token)
-            if time.monotonic()-config_check > 1:
-                paths = [CALIB, URDF, Path(__file__), Path(__file__).with_name('base_geometry.py'),
-                         Path(__file__).with_name('scene_state.py'), Path(__file__).with_name('stable_observation.py'),
-                         Path(__file__).with_name('measurement_contract.py'), Path(__file__).with_name('candidate_roi.py')]
-                if policy_path:
-                    paths.append(Path(policy_path))
-                try:
-                    current = tuple((str(p), p.stat().st_mtime_ns, p.stat().st_size) for p in paths)
-                except OSError:
-                    current = ('configuration file missing',)
-                if initial_identity is None:
-                    initial_identity = current
-                state.configuration_fault = state.configuration_fault or current != initial_identity
-                config_check = time.monotonic()
+                feedback.ingest(t, arm, joint, now, session)
             now = node.get_clock().now().nanoseconds
-            raw_good = audit.qualification(now,policy.state_age_s)['ok']
-            state.tick(now, feedback, raw_good, audit.token)
+            raw_good = feedback.at(now, now)['ok']
+            state.tick(now, feedback, raw_good, session)
             if measurement_dropped:
-                state.observation.invalidate('bounded scene measurement queue overflow')
-                state.observation.requested = True
+                node.get_logger().warning('scene measurement queue overflow or oversized packet; dropped input')
             for wire in incoming:
                 try:
                     packet = decode(wire)
                     now = node.get_clock().now().nanoseconds
-                    audit_evidence=audit.qualification(now,policy.state_age_s)
-                    record = state.process(packet, now, feedback, audit_evidence['ok'], audit.token,audit_evidence)
+                    record = state.process(packet, now, feedback, feedback.at(now, now)['ok'], session)
                 except (ContractError, KeyError, TypeError, ValueError, OverflowError, RecursionError) as error:
                     packet_fault.failure(str(error), '/perception/xiangqi/measurements',
                                          'scene measurement rejected; current coordinates invalidated')
@@ -205,7 +233,7 @@ def main():
                     publish(record)
                 stale_sent = False
             now = node.get_clock().now().nanoseconds
-            state.tick(now, feedback, audit.qualification(now,policy.state_age_s)['ok'], audit.token)
+            state.tick(now, feedback, feedback.at(now, now)['ok'], session)
             if not state.source_fresh(now) and not stale_sent:
                 record = state.expired_record(now)
                 if record is not None:
@@ -215,23 +243,29 @@ def main():
                 response = state.observation.request(command, now)
                 try:
                     response_wire = encode_json(response)
-                except ContractError:
+                except ContractError as error:
                     input_rejections['response JSON rejected'] += 1
+                    node.get_logger().error(f'observation response JSON rejected: {error}')
                     continue
                 response_pub.publish(String(data=response_wire))
             if time.monotonic()-last_status > .1:
                 status = state.observation.status(now)
                 status['transport_rejections'] = dict(input_rejections)
-                status_pub.publish(String(data=encode_json(status)))
+                try:
+                    status_pub.publish(String(data=encode_json(status)))
+                except ContractError as error:
+                    node.get_logger().error(f'observation status JSON rejected: {error}')
                 last_status = time.monotonic()
             if time.monotonic()-last_hint > .1:
                 hint = state.hint(now)
                 if hint is not None:
-                    hint_pub.publish(String(data=encode_json(hint, max_bytes=4096)))
+                    try:
+                        hint_pub.publish(String(data=encode_json(hint, max_bytes=4096)))
+                    except ContractError as error:
+                        node.get_logger().error(f'ROI hint JSON rejected: {error}')
                 last_hint = time.monotonic()
             time.sleep(.002)
     finally:
-        audit.close()
         rclpy.shutdown()
         spin.join(timeout=2)
         node.destroy_node()

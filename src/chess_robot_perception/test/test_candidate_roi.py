@@ -205,12 +205,12 @@ class CandidateRoiTests(unittest.TestCase):
                    lambda p:p.update(full_candidate_count=5)]
         for change in changes:
             p = packet();change(p)
-            state = SceneState(base=FixtureBase()); f = FeedbackWindow()
+            state = SceneState(base=FixtureBase()); f = FeedbackWindow(stationary_rad_s=.01)
             with self.assertRaises(ContractError):scene_process(state,f,p)
             self.assertIsNone(state.guard.epoch)
 
     def test_unknown_candidate_cannot_pollute_votes_or_seed_snapshot(self):
-        state = SceneState(base=FixtureBase()); f = FeedbackWindow()
+        state = SceneState(base=FixtureBase()); f = FeedbackWindow(stationary_rad_s=.01)
         for i in range(65):
             p = packet(i)
             p['detections'][0].update(class_name='unknown',classification_valid=False,
@@ -222,7 +222,7 @@ class CandidateRoiTests(unittest.TestCase):
         self.assertTrue(all('unknown' not in t['class_votes'] for t in state.tracker.tracks.values()))
 
     def locked(self):
-        state = SceneState(base=FixtureBase());f = FeedbackWindow()
+        state = SceneState(base=FixtureBase());f = FeedbackWindow(stationary_rad_s=.01)
         for i in range(65):result,now=scene_process(state,f,packet(i))
         self.assertTrue(state.observation.status(now)['observation_eligible'])
         return state,f
@@ -244,7 +244,7 @@ class CandidateRoiTests(unittest.TestCase):
             self.assertFalse(state.observation.status(now)['observation_eligible'])
 
     def test_class_change_during_collection_restarts_sample(self):
-        state=SceneState(base=FixtureBase());f=FeedbackWindow()
+        state=SceneState(base=FixtureBase());f=FeedbackWindow(stationary_rad_s=.01)
         for i in range(40):scene_process(state,f,packet(i))
         p=packet(40);p['detections'][0]['class_name']='red_rook'
         scene_process(state,f,p)
@@ -252,7 +252,7 @@ class CandidateRoiTests(unittest.TestCase):
         self.assertIsNone(state.observation.snapshot)
 
     def test_single_geometry_rejection_skips_frame_without_resetting_window(self):
-        state=SceneState(base=FixtureBase());f=FeedbackWindow()
+        state=SceneState(base=FixtureBase());f=FeedbackWindow(stationary_rad_s=.01)
         for i in range(30):scene_process(state,f,packet(i))
         before=len(state.observation.frames)
         p=packet(30);p['detections'][0]['camera_geometry_valid']=False
@@ -265,7 +265,7 @@ class CandidateRoiTests(unittest.TestCase):
         self.assertLess(state.observation.snapshot['targets'][0]['valid_fraction'],1.)
 
     def test_last_sample_movement_cannot_hide_inside_p95_and_grant_eligibility(self):
-        state=SceneState(base=FixtureBase());f=FeedbackWindow()
+        state=SceneState(base=FixtureBase());f=FeedbackWindow(stationary_rad_s=.01)
         # Tracker confirmation starts sampling at frame 2; frame 62 closes 2s.
         for i in range(62):scene_process(state,f,packet(i))
         self.assertIsNone(state.observation.snapshot)
@@ -277,7 +277,7 @@ class CandidateRoiTests(unittest.TestCase):
         self.assertEqual(state.observation.counts['lock_scene_mismatch'],1)
 
     def test_full_candidate_movement_survives_overlapping_old_roi_geometry(self):
-        state=SceneState(base=FixtureBase());feedback=FeedbackWindow()
+        state=SceneState(base=FixtureBase());feedback=FeedbackWindow(stationary_rad_s=.01)
         e=Experiment.__new__(Experiment);e.camera_only=True;e.imgsz=640
         old=[500,300,550,350];moved=[522,300,572,350]
         for i in range(66):

@@ -1,12 +1,14 @@
 """Persistent 3-D track IDs. Association never uses detection list indices as identity."""
-import json,math
+import json,math,logging
 from pathlib import Path
 import numpy as np
 from scipy.optimize import linear_sum_assignment
+from chess_robot_perception.log_events import RepeatedFault
 
 class PieceTracker:
-    def __init__(self,path=None):
+    def __init__(self,path=None,logger=None):
         self.path=Path(path) if path else None;self.tracks={};self.next_id=1
+        self.write_fault = RepeatedFault(logger or logging.getLogger(__name__), 'track_state_write_failed')
         if self.path and self.path.exists():
             data=json.loads(self.path.read_text());assert data['schema']=='xiangqi_tracks/v1'
             self.tracks={int(t['id']):t for t in data['tracks']};self.next_id=data['next_id']
@@ -65,7 +67,14 @@ class PieceTracker:
         if current:self.startup_frames_left=max(0,self.startup_frames_left-1)
         if self.path:
             data=dict(schema='xiangqi_tracks/v1',next_id=self.next_id,tracks=list(self.tracks.values()))
-            tmp=self.path.with_suffix('.tmp');tmp.write_text(json.dumps(data,indent=2,allow_nan=False));tmp.replace(self.path)
+            tmp=self.path.with_suffix('.tmp')
+            try:
+                tmp.write_text(json.dumps(data,indent=2,allow_nan=False))
+                tmp.replace(self.path)
+            except (OSError, ValueError, TypeError) as error:
+                self.write_fault.failure(str(error), str(self.path), 'in-memory tracking continues')
+            else:
+                self.write_fault.recover()
         return detections
 
 def check():

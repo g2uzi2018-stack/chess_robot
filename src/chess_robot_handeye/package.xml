@@ -10,6 +10,7 @@
   <depend>chess_robot_interface</depend>
   <depend>chess_robot_twist</depend><depend>cv_bridge</depend><depend>libopencv-dev</depend><depend>yaml-cpp</depend>
   <test_depend>ament_cmake_gtest</test_depend>
+  <test_depend>chess_robot_description</test_depend>
   <test_depend>python3-yaml</test_depend>
   <test_depend>python3-opencv</test_depend>
   <test_depend>python3-numpy</test_depend>

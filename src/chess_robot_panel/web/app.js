@@ -180,7 +180,7 @@
     }
     armServer=data.server_id;
     if(armObserved!==c.request_id) {armObserved=c.request_id;armTransportNote='';}
-    const valid=a.fresh && a.joints_valid && a.matched && Array.isArray(a.positions_deg) && a.positions_deg.length===6 && a.positions_deg.every(Number.isFinite);
+    const valid=a.fresh && a.joints_valid && Array.isArray(a.positions_deg) && a.positions_deg.length===6 && a.positions_deg.every(Number.isFinite);
     for(let i=0;i<6;i++) {
       $(`joint-measured-${i}`).textContent=valid ? `${a.positions_deg[i].toFixed(2)}°` : '—';
       if(valid && !armInitialized.has(i)) {

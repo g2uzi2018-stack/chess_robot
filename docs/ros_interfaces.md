@@ -9,7 +9,7 @@
 | 默认节点名 | 包 / 职责 | 开发入口 |
 | --- | --- | --- |
 | `/chess_robot_arm` | chess_robot_arm；Nova5 通信、运动执行、几何和绕转状态 | `ros2 launch chess_robot_arm arm.launch.py`；默认配置为只读、执行关闭，现场覆盖见机械臂操作 |
-| `/gripper_node` | chess_robot_gripper；AG95 通信、开度与夹持动作 | `ros2 launch chess_robot_gripper gripper.launch.py`，核对配置选择 |
+| `/gripper_node` | chess_robot_gripper；AG95 通信、开度与夹持动作 | `ros2 launch chess_robot_gripper gripper.launch.py`；默认 hardware.yaml，tcp_rtu 只读；显式选择 mock.yaml 使用模拟 |
 | `/vision_node` | chess_robot_vision；D405 基础 RGB-D、校正和帧信息 | `ros2 launch chess_robot_vision vision.launch.py` |
 | `/preview_node` | chess_robot_preview；按需图像编码和 HTTP 预览 | `ros2 launch chess_robot_preview preview.launch.py`；组合 camera_preview.launch.py 还启动相机 |
 | `/xiangqi_perception` | chess_robot_perception；RGB-D 棋子测量 | `scripts/start_perception.sh`，路径相对包目录 |
@@ -17,7 +17,7 @@
 | `/xiangqi_tracking_preview` | chess_robot_tracking_preview；识别结果叠加 | `ros2 run chess_robot_tracking_preview tracking_preview` |
 | `/xiangqi_scan_controller` | chess_robot_tasks；观察点扫描调度 | `ros2 run chess_robot_tasks scan_controller --config <JSON> --output <新目录>` |
 | `/xiangqi_pick_stack_controller` | chess_robot_tasks；抓放、排一行及准备流程使用的 ROS 客户端 | `ros2 run chess_robot_tasks pick_stack ...` 或包 scripts/run_speed_demo.sh |
-| `/panel_node` | chess_robot_panel；网页设备控制 | panel.launch.py；manual_panel.launch.py 还启动夹爪 |
+| `/panel_node` | chess_robot_panel；网页设备控制 | panel.launch.py；manual_panel.launch.py 还启动真实只读夹爪；enable_control 控制手动操作或只读展示 |
 | `/chess_robot_handeye` | chess_robot_handeye；标定采样、求解、验证 | handeye.launch.py；模板默认 validate，无 ROS I/O |
 
 模型包、接口包和扭转库不要求各自启动节点。chess_robot_validation 是按需只读/仿真诊断工具包，入口见其 README；不会随业务启动自动运行。
@@ -43,6 +43,7 @@
 反馈时效由 feedback.freshness_s 判定，扭转历史连续性由 reference.max_feedback_gap_s 与 Tracker 步长判定。执行中非 5/7 模式触发 Stop 收尾；Stop 闭锁或命令会话故障在空闲、新鲜低速 mode 4/5 实测持续 tolerances.dwell_s 后自动解除，不重发旧动作。
 
 arm 的 `test_fixture=true` 会把上述 `/arm/` 前缀改为 `/simulation/arm/`。运动长度 m、角度 rad，TCP 位于 base_link，四元数按 XYZW。
+夹爪命令结果不明时保持该结果，空闲轮询两次取得新鲜有效、未运动反馈后自动恢复接单。面板使用最新 ArmState 与关节位置，默认 low 档；设备执行互斥，面板未知结果可由迟到结果或持续 2 s 新鲜空闲反馈解除。
 机械臂和夹爪状态使用可靠 Topic；具体队列、周期和配置入口见 node.cpp 与包内 config。实体驱动的通信、拒绝和恢复条件见对应驱动和配置说明。
 
 ## 3 相机、感知和显示
@@ -79,6 +80,7 @@ vision 负责采集、校正和数据发布，不保存采样文件。preview �
 | `/chess_robot_handeye/abort` | Service / std_srvs/srv/Trigger | handeye → 操作者调用 | 请求终止；响应不证明实体已停止 |
 
 稳定窗口和快照规则见 [stable_observation.py](../src/chess_robot_perception/chess_robot_perception/stable_observation.py) 及 [观察说明](vision/stable-observation.md)。
+场景从机械臂参数服务读取 `tolerances.stationary_rad_s`，使用实测上报关节速度、0.6 s 成像等待及原姿态漂移要求。输出保留 `configuration_valid=true`、`stationary_generation`、`controller_epoch`（场景启动标识）及 `track_namespace`。
 扫描按所选 config/scan JSON 的观察点、确认和截止条件采样；任务读取驱动停稳容差，连续停稳后采图，短时反馈抖动清零计时与当前窗口；抓放按 config/pick JSON 调度，实际 arm/夹爪动作通过公开 Action。
 手眼的 Topic 和 Action 名通过 handeye 配置指定，abort 使用私有名 ~/abort，随节点实例名称变化。
 

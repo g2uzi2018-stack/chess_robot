@@ -38,8 +38,7 @@ They are not board locations or flange coordinates.
   to the already running arm. No images are sampled and no solution is accepted.
   Each goal is planned from the current measured pose: this is NOT certification
   of the sequence of transfers or camera visibility. No automatic motion occurs.
-* `execute`: requires all three explicit attestations `execution.enabled`,
-  `execution.poses_confirmed`, `board.confirmed`, enough train/validation poses,
+* `execute`: requires `execution.enabled=true`, enough train/validation poses,
   valid board parameters and live arm/vision streams. This mode sends real goals
   when `fixture=false`. Keep it disabled until separately authorized and checked.
   Before EVERY execute goal, a fresh exactly matched image/CameraInfo/FrameInfo

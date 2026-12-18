@@ -55,7 +55,7 @@ def main():
     n = read_mapping(Path(args.template))
     n['mode'] = 'plan' if args.case == 'plan' else 'execute'
     n['output_directory'] = str(root / 'session')
-    n['execution'] = {'enabled': True, 'fixture': True, 'poses_confirmed': True}
+    n['execution'] = {'enabled': True, 'fixture': True}
     n['arm'].update(action='/simulation/arm/move',
                     state_topic='/simulation/arm/state',
                     joint_topic='/simulation/arm/joint_states',
@@ -63,7 +63,7 @@ def main():
     n['vision'].update(image_topic='/simulation/vision/color/image_rect',
                        camera_info_topic='/simulation/vision/color/camera_info',
                        frame_info_topic='/simulation/vision/frame_info')
-    n['board'].update(confirmed=True, squares_x=11, squares_y=8,
+    n['board'].update(squares_x=11, squares_y=8,
                       square_length_m=.015, marker_length_m=.01125,
                       dictionary_id=5, legacy_pattern=True)
     n['poses'] = [{'id': 'bootstrap', 'role': 'train',

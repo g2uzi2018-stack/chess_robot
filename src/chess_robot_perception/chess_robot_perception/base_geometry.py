@@ -20,7 +20,7 @@ def base_transform(model, metadata):
     arm, joint = metadata.get('arm', {}), metadata.get('joint', {})
     if not metadata.get('base_eligible', False):
         return None, None, metadata.get('base_reason', 'synchronized stopped feedback unavailable')
-    if not measured_stopped(arm, joint, metadata.get('joint_age_s', 0)):
+    if not measured_stopped(arm, joint, metadata.get('joint_age_s', 0), metadata.get('stationary_rad_s')):
         return None, None, 'measured feedback rejected'
     if model.X is None or model.fk is None:
         return None, None, model.base_model_reason

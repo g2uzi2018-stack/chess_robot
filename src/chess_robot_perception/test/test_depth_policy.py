@@ -160,7 +160,7 @@ class DepthPolicyTests(unittest.TestCase):
             with self.assertRaises(ContractError):validate(p,p['stamp_ns']+30_000_000)
 
     def test_shadow_never_seeds_snapshot_despite_correct_labels_and_geometry(self):
-        state=SceneState(base=FixtureBase());feedback=FeedbackWindow()
+        state=SceneState(base=FixtureBase());feedback=FeedbackWindow(stationary_rad_s=.01)
         shadow=recognize()[0]['depth_scan']
         for i in range(65):
             p=packet(i)

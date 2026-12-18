@@ -10,17 +10,13 @@ C++17 / ROS 2 Humble。`panel_node` 在 AGX 提供浏览器界面，通过现有
 
 六行 J1～J6 显示实测角度（°）。− / ＋ 根据当前反馈移动一步，默认 1°，步长可设 0.1～5°；按住不会重复运动。也可输入目标角度，再点击该行“执行”；输入或按回车本身不发送目标，状态刷新保留未提交输入。
 
-`GET /api/state` 包含 `arm`、`arm_config`、`arm_command`；`GET /api/arm/state` 提供独立机械臂快照。`POST /api/arm/joint` 接收 `{request_id, server_id, joint_index, target_deg}`，joint_index=0～5。后端订阅并按原始时间戳匹配 `/arm/state` 与 `/arm/joint_states`，将角度转成 rad，经 `/arm/move_joints` MoveJoints Action 发送，其他关节保持当前实测值。
+`GET /api/state` 包含 `arm`、`arm_config`、`arm_command`；`GET /api/arm/state` 提供独立机械臂快照。`POST /api/arm/joint` 接收 `{request_id, server_id, joint_index, target_deg}`，joint_index=0～5。后端分别订阅 `/arm/state` 与 `/arm/joint_states`，取得最新关节位置及其原始时间戳，将角度转成 rad，经 `/arm/move_joints` MoveJoints Action 发送，其他关节保持当前实测值。
 
-### 实测状态配对与准入
+### 实测状态与准入
 
-ArmState与JointState使用QoS深度20，各自缓存最多32帧。只使用完全相同原始采集时间戳的真实配对，不把两路“各自最新一条”强行合成，也不刷新或伪造stamp。较新一侧可短时等待另一侧；选中的pair相对最新流最多落后100ms，并继续满足原1秒source/receive新鲜度。
+`enable_control=true` 允许真实或模拟机械臂与夹爪的显式手动操作，false 时为只读展示。包内 panel.yaml 默认 true，开发组合入口覆盖为 false。机械臂按钮要求最新 ArmState 新鲜（≤1 s）、参考有效、设备空闲、面板无在途机械臂或夹爪指令、夹爪空闲，同时需要有效关节位置和可用的 Action。单次改变不超过 `arm_max_delta_deg`（上限 10°），默认 profile 为 low。停稳、控制器模式、预期起点、限位及几何等由 MoveJoints 驱动检查，结果说明在网页显示。
 
-最新尚未配对的状态一旦参考无效、忙、控制器未就绪、非静止，或包含NaN/非法时间戳、同一路输入的时间戳回退或重复，立即清空pair与缓存并封禁准入。故障后必须形成全新的完整安全pair才恢复，pair的source stamp须严格晚于观察到unsafe时的ROS时刻；故障前采集、故障后排队到达的旧pair不能解锁，单路safe样本也不能复活故障前缓存；同一路同stamp重复包不刷新或覆盖状态。机械臂source未来时间戳严格拒绝，旧包仍受原1秒界限约束。故障恢复锁也禁用夹爪互斥入口，直到新安全pair形成。缓存解决异步到达和短时丢单路，不掩盖持续缺帧或增加原时效上限。HTTP可达不等于can_move=true；每次发送仍通过底层Action和实际反馈检查。
-
-本次修复与部署前后采样见[项目发布记录](../../runs/records/validation/project-release-20261102.md)。该记录的只读准入检查没有发送真实关节或夹爪命令。
-
-默认 `enable_arm_control=false`。启用必须同时满足 `enable_control=true`；实机还要求 `allow_hardware=true`。单次改变不超过 `arm_max_delta_deg`（上限 10°）；默认 profile 为 roundtrip_low，底层仍执行全部限位、几何、扭转及到位检查。参考有效、反馈新鲜且停稳、Action 可用才能发送。面板内夹爪和机械臂互斥，不自动 Home、初始化、使能、清错或重发。确定未执行的失败允许手动改值重试；执行结果不确定或超时保持锁定，迟到结果不能自动解锁。
+夹爪操作与机械臂执行互斥，机械臂反馈过期或参考无效时仍可按夹爪自身反馈操作。动作结果未知时等待有效的迟到结果，或根据对应设备持续 2 s 的新鲜空闲反馈恢复接单并提示结果未知。面板不会自动 Home、初始化、使能、清错或重发。
 
 2026-10-31 历史部署前缀为主工程 `runs/joint_panel_20261031_01/install`；配置与回滚副本位于该目录旁的 `deployment/`。机械臂由 `chess_robot_arm.service` 管理，面板和夹爪由 `chess_robot_console.service` 管理，原 `chess_robot_manual_panel.service` 已停止。这不是当前版本选择指令；实际前缀以service和进程为准。下方原夹爪版本段仅保留历史来源。
 
@@ -59,12 +55,13 @@ colcon --log-base build/colcon_logs build --base-paths src/chess_robot_interface
   --build-base build/ros --install-base install/dev --executor sequential
 source install/dev/setup.bash
 export ROS_DOMAIN_ID=89 ROS_LOCALHOST_ONLY=1
-ros2 launch chess_robot_gripper gripper.launch.py
+ros2 launch chess_robot_gripper gripper.launch.py \
+  config:=$(ros2 pkg prefix --share chess_robot_gripper)/config/mock.yaml
 # 另一终端，同样 source 和 ROS 环境
 ros2 launch chess_robot_panel panel.launch.py
 ```
 
-默认面板绑定 127.0.0.1:8089，仅允许模拟设备；启动并不发送初始化或开合。
+默认面板绑定 127.0.0.1:8089；启用控制时可操作真实或模拟设备，启动并不发送动作。
 通过 SSH 本地转发可访问：
 
 ```bash
@@ -75,7 +72,7 @@ ssh -p 6021 -L 8089:127.0.0.1:8089 kuang@119.45.181.86
 
 ## 现场使用
 
-复制 `config/panel.yaml` 为现场文件，把 `allow_hardware` 改为 true；局域网访问可将
+复制 `config/panel.yaml` 为现场文件，通过 `enable_control` 选择控制或只读展示；局域网访问可将
 `bind_address` 设为 AGX 的具体局域网地址（例如 192.168.30.26），不建议监听所有网卡。
 面板与已运行夹爪均使用 `ROS_DOMAIN_ID=90 ROS_LOCALHOST_ONLY=1`，不要重复启动夹爪驱动。
 夹爪现场配置本身还需 `enable_commands=true`。面板不替驱动改参数或开工具电源；机械臂运动仅通过新增的显式关节操作发送。
@@ -93,10 +90,10 @@ ros2 launch chess_robot_panel panel.launch.py config:=/absolute/path/panel.site.
 - POST 须有 `Content-Type: application/json` 和 `X-Panel-Request: 2`；旧版1返回403，要求刷新界面，以免旧按钮继续直接全开/全闭。
 - server_id 取自本次进程的 GET；进程重启后旧页面的写请求被拒绝。
 - 202 仅表示请求登记，结果由 Action 回调更新；不把 HTTP 成功当成执行成功。
-- 同一时刻一个请求，无队列、无自动重试。进程内保存最多4096个请求ID，不淘汰重放记录，满后拒绝新请求。
+- 同一时刻一个请求，无队列、无自动重试。进程内保存最多4096个请求ID，满后清空旧记录并继续接单。网页每次操作使用新 UUID。
 - 相同ID相同参数不再发送，不同参数拒绝。页面刷新/重连不发送命令。
 - 后端检查新鲜反馈（包含消息接收后的经过时间）、初始化、命令启用、忙闲及 Action 可用性。
-- 发出后超时/通信异常或未收结果会锁定，不把客户端超时当物理停止。检查实物后按驱动规则恢复并重启面板。
+- 发出后超时/通信异常或未收结果进入结果未知状态，等待迟到结果或持续 2 s 的设备新鲜空闲反馈恢复接单。客户端超时本身不能证明物理停止。
 - 不访问 RS485 或机械臂控制器端口；仅复用两个驱动的 ROS Action。
 
 HTTP 使用 Boost.Beast，单独 I/O 线程与 ROS executor；输入体限制8KiB、连接有读写超时。

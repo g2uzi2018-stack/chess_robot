@@ -18,7 +18,7 @@ class Decoupling(unittest.TestCase):
   self.joint=dict(name=['joint'+str(i) for i in range(1,7)],position=[0.]*6,velocity=[0.]*6)
   self.arm=dict(feedback_fresh=True,reference_valid=False,simulated=False,busy=False,controller_mode=4,tcp=dict(header=dict(frame_id='base_link'),pose=dict(position=dict(x=0,y=0,z=0))))
  def run_frame(self,base=False,**extra):
-  m=dict(K=self.K,stamp_ns=100,base_eligible=base,arm=self.arm,joint=self.joint);m.update(extra)
+  m=dict(K=self.K,stamp_ns=100,base_eligible=base,arm=self.arm,joint=self.joint,stationary_rad_s=.01);m.update(extra)
   return self.e.run(self.color,self.depth,m,draw=False,detection=self.packet)[0]
  def test_no_arm_and_model_still_produce_camera_geometry(self):
   self.e.X=None;r=self.run_frame(arm={},joint={});d=r['detections'][0]
@@ -33,7 +33,8 @@ class Decoupling(unittest.TestCase):
   for update in [dict(feedback_fresh=False),dict(controller_mode=7),dict(busy=True),dict(simulated=True)]:
    saved=dict(self.arm);self.arm.update(update);r=self.run_frame(True)
    self.assertFalse(r['base_transform_valid']);self.assertTrue(r['detections'][0]['camera_geometry_valid']);self.arm=saved
-  self.joint['velocity'][0]=.003;self.assertFalse(self.run_frame(True)['base_transform_valid'])
+  self.joint['velocity'][0]=.003;self.assertTrue(self.run_frame(True)['base_transform_valid'])
+  self.joint['velocity'][0]=.0101;self.assertFalse(self.run_frame(True)['base_transform_valid'])
  def test_model_mismatch_invalid_depth_and_generation_revocation(self):
   self.arm['tcp']['pose']['position']['x']=.001;r=self.run_frame(True)
   self.assertFalse(r['base_transform_valid']);self.assertTrue(r['camera_geometry_valid'])

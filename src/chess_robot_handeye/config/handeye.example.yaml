@@ -5,7 +5,6 @@ output_directory: handeye_REPLACE_WITH_NEW_RUN # relative to this YAML file
 execution:
   enabled: false
   fixture: false
-  poses_confirmed: false
 arm:
   action: /arm/move
   state_topic: /arm/state
@@ -26,7 +25,6 @@ vision:
   frame_info_topic: /vision/frame_info
   optical_frame: d405_color_optical_frame
 board:
-  confirmed: false
   # UNKNOWN: obtain factory pattern/measurements and verify image IDs before execute.
   squares_x: 0
   squares_y: 0

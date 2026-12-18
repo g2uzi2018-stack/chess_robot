@@ -63,12 +63,13 @@ class SplitTests(unittest.TestCase):
             self.assertNotIn('base_surface_center_m', d)
             self.assertIn('instance_index', d)
         self.assertEqual(p['stamp_ns'], T)
+        self.assertTrue(p['configuration_valid'])
 
     def test_source_module_has_no_arm_subscription_or_audit_import(self):
         text = (Path(__file__).resolve().parents[1]/'chess_robot_perception/perception_node.py').read_text()
         tree = ast.parse(text)
         imports = [n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)]
-        self.assertNotIn('chess_robot_interface.msg', imports)
+        self.assertNotIn('ArmState', text)
         self.assertNotIn('chess_robot_perception.stable_observation', imports)
         self.assertNotIn('/arm/', text)
         self.assertNotIn('AuditEpoch', text)
@@ -76,7 +77,7 @@ class SplitTests(unittest.TestCase):
 
     def test_no_arm_keeps_camera_geometry_and_revokes_base(self):
         state = self.scene()
-        result = state.process(packet(), T+30_000_000, FeedbackWindow(), False, 'controller-one')
+        result = state.process(packet(), T+30_000_000, FeedbackWindow(stationary_rad_s=.01), False, 'controller-one')
         self.assertTrue(result['detection_valid'] and result['camera_geometry_valid'])
         self.assertFalse(result['base_transform_valid'])
         self.assertTrue(all(d['camera_geometry_valid'] and d['track_id'] is None for d in result['detections']))
@@ -84,7 +85,7 @@ class SplitTests(unittest.TestCase):
 
     def test_original_camera_and_base_geometry_and_stable_ids(self):
         state = self.scene()
-        f = FeedbackWindow()
+        f = FeedbackWindow(stationary_rad_s=.01)
         for i in range(5):
             p = packet(i)
             now = p['stamp_ns']+30_000_000
@@ -99,7 +100,7 @@ class SplitTests(unittest.TestCase):
 
     def test_two_second_snapshot_and_single_consumption(self):
         state = self.scene()
-        f = FeedbackWindow()
+        f = FeedbackWindow(stationary_rad_s=.01)
         for i in range(65):
             p = packet(i)
             now = p['stamp_ns']+30_000_000
@@ -117,7 +118,7 @@ class SplitTests(unittest.TestCase):
         self.assertFalse(s['motion_ready'] or s['grasp_ready'])
 
     def test_full_frame_required_after_collect(self):
-        state = self.scene(); f = FeedbackWindow()
+        state = self.scene(); f = FeedbackWindow(stationary_rad_s=.01)
         for i in range(65):
             p = packet(i); p.update(full_scene_coverage=False,classification_complete=False)
             now = p['stamp_ns']+30_000_000
@@ -136,7 +137,7 @@ class SplitTests(unittest.TestCase):
         with self.assertRaises(ContractError):g.accept(packet(4), packet(4)['stamp_ns'])
 
     def test_perception_restart_retires_tracks_and_snapshots(self):
-        state = self.scene(); f = FeedbackWindow()
+        state = self.scene(); f = FeedbackWindow(stationary_rad_s=.01)
         for i in range(65):
             p = packet(i); now = p['stamp_ns']+30_000_000; feed(f, now)
             state.process(p, now, f, True, 'controller-one')
@@ -150,7 +151,7 @@ class SplitTests(unittest.TestCase):
         self.assertEqual(old_sid, state.observation.snapshot['snapshot_id'])
 
     def test_source_loss_does_not_renew_stamp_or_leave_xyz(self):
-        state = self.scene(); f = FeedbackWindow(); now = T+30_000_000; feed(f, now)
+        state = self.scene(); f = FeedbackWindow(stationary_rad_s=.01); now = T+30_000_000; feed(f, now)
         state.process(packet(), now, f, True, 'controller-one')
         now += 600_000_000; feed(f, now); state.tick(now, f, True, 'controller-one')
         r = state.expired_record(now)
@@ -160,24 +161,34 @@ class SplitTests(unittest.TestCase):
         self.assertNotIn('camera_surface_center_m', r['detections'][0])
         self.assertNotIn('base_surface_center_m', r['detections'][0])
 
-    def test_configuration_change_latches_until_new_source(self):
-        state = self.scene(); f = FeedbackWindow()
+    def test_intrinsics_change_latches_until_new_source(self):
+        state = self.scene(); f = FeedbackWindow(stationary_rad_s=.01)
         p = packet(); now = T+30_000_000; feed(f, now); state.process(p, now, f, True, 'controller-one')
         p = packet(1); p['identity']['model'] = 'different'
+        now = p['stamp_ns']+30_000_000; feed(f, now)
+        self.assertTrue(state.process(p, now, f, True, 'controller-one')['base_transform_valid'])
+        self.assertFalse(state.source_configuration_fault)
+        p = packet(2); p['source_K'][0] += 1.
         now = p['stamp_ns']+30_000_000; feed(f, now)
         r = state.process(p, now, f, True, 'controller-one')
         self.assertFalse(r['base_transform_valid'])
         self.assertTrue(state.source_configuration_fault)
-        p = packet(2); now = p['stamp_ns']+30_000_000; feed(f, now)
+        p = packet(3); now = p['stamp_ns']+30_000_000; feed(f, now)
         self.assertFalse(state.process(p, now, f, True, 'controller-one')['base_transform_valid'])
         p = packet(0, epoch='new', timestamp=now+30_000_000); now = p['stamp_ns']+10_000_000; feed(f, now)
         self.assertTrue(state.process(p, now, f, True, 'controller-one')['base_transform_valid'])
 
-    def test_scene_configuration_change_cannot_grant_base(self):
-        state = self.scene(); state.configuration_fault = True
-        f = FeedbackWindow(); now = T+30_000_000; feed(f, now)
-        r = state.process(packet(), now, f, True, 'controller-one')
-        self.assertTrue(r['camera_geometry_valid']); self.assertFalse(r['base_transform_valid'])
+    def test_invalid_configuration_flag_does_not_latch(self):
+        state = self.scene()
+        f = FeedbackWindow(stationary_rad_s=.01)
+        p = packet(); now = T+30_000_000; feed(f, now)
+        state.process(p, now, f, True, 'controller-one')
+        p = packet(1); p.update(configuration_valid=False, detection_valid=False, camera_geometry_valid=False, detections=[])
+        now = p['stamp_ns']+30_000_000; feed(f, now)
+        state.process(p, now, f, True, 'controller-one')
+        self.assertFalse(state.source_configuration_fault)
+        p = packet(2); now = p['stamp_ns']+30_000_000; feed(f, now)
+        self.assertTrue(state.process(p, now, f, True, 'controller-one')['base_transform_valid'])
 
     def test_expired_future_invalid_and_unbounded_messages_reject(self):
         p = packet()
@@ -202,7 +213,7 @@ class SplitTests(unittest.TestCase):
         self.assertEqual(p['detections'][0]['camera_surface_center_m'], d['camera_surface_center_m'])
 
     def test_roi_hint_fallback_expiry_source_reset_and_reorder(self):
-        state = self.scene(); f = FeedbackWindow(); now = T+30_000_000; feed(f, now)
+        state = self.scene(); f = FeedbackWindow(stationary_rad_s=.01); now = T+30_000_000; feed(f, now)
         state.process(packet(), now, f, True, 'controller-one')
         hint = state.hint(now); hint.update(full_image=False, roi_xyxy=[0, 0, 720, 720])
         control = RoiHint()

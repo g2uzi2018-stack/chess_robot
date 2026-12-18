@@ -85,7 +85,6 @@ Config loadConfig(const std::string &path) {
   auto e = n["execution"];
   read(e, "enabled", c.enabled);
   read(e, "fixture", c.fixture);
-  read(e, "poses_confirmed", c.poses_confirmed);
   auto a = n["arm"];
   read(a, "action", c.action);
   read(a, "state_topic", c.state);
@@ -110,7 +109,6 @@ Config loadConfig(const std::string &path) {
   read(v, "frame_info_topic", c.frame);
   read(v, "optical_frame", c.optical);
   auto b = n["board"];
-  read(b, "confirmed", c.board.confirmed);
   read(b, "squares_x", c.board.squares_x);
   read(b, "squares_y", c.board.squares_y);
   read(b, "square_length_m", c.board.square_m);
@@ -219,9 +217,8 @@ void validateConfig(const Config &c, bool ready) {
     }
   }
   if (ready) {
-    if (!c.enabled || !c.poses_confirmed || !c.board.confirmed) {
-      throw Error("execute requires explicit enabled, poses_confirmed and "
-                  "board.confirmed");
+    if (!c.enabled) {
+      throw Error("execute requires execution.enabled");
     }
     makeBoard(c.board);
     int train = 0, val = 0;
@@ -298,7 +295,7 @@ cv::Ptr<cv::aruco::CharucoBoard> makeBoard(const Board &b) {
       b.marker_m <= 0 || b.marker_m >= b.square_m ||
       !std::isfinite(b.square_m) || !std::isfinite(b.marker_m) ||
       b.dictionary < 0 || b.dictionary > 16) {
-    throw Error("invalid/unconfirmed board geometry or dictionary (OpenCV "
+    throw Error("invalid board geometry or dictionary (OpenCV "
                 "predefined 0..16)");
   }
   if (!b.legacy) {

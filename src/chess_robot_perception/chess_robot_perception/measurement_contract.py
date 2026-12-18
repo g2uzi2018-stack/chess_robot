@@ -154,9 +154,9 @@ def producer_json_value(value):
     return convert(value, 0)
 
 
-def camera_measurement(record, metadata, source_epoch, sequence, published_ns, configuration_valid=True):
+def camera_measurement(record, metadata, source_epoch, sequence, published_ns):
     """Copy small scalars/vectors only; no full masks, robot state or stable IDs."""
-    if not record.get('detection_valid') or not configuration_valid:
+    if not record.get('detection_valid'):
         # Invalid camera data (including NaN K) is an event, not a valid model
         # measurement. Keep only finite, typed routing metadata for recovery.
         K = metadata.get('K')
@@ -165,7 +165,7 @@ def camera_measurement(record, metadata, source_epoch, sequence, published_ns, c
                       source_epoch=source_epoch, sequence=sequence, perception_publish_ns=published_ns,
                       source_K=copy.deepcopy(K) if vector(K, 9) else None,
                       rgbd_frame_key=metadata['rgbd_frame_key'], camera_epoch=metadata['camera_epoch'],
-                      image_size=[1280,720], configuration_valid=bool(configuration_valid),
+                      image_size=[1280,720], configuration_valid=True,
                       detection_valid=False, camera_geometry_valid=False, detections=[],
                       motion_ready=False, grasp_ready=False, robot_commands=0,
                       reason=str(record.get('reason', 'camera image/configuration rejected'))[:256])
@@ -196,13 +196,10 @@ def camera_measurement(record, metadata, source_epoch, sequence, published_ns, c
     packet.update(schema=SCHEMA, frame_id=CAMERA_FRAME, camera_frame_id=CAMERA_FRAME,
                   source_epoch=source_epoch, sequence=sequence, perception_publish_ns=published_ns,
                   source_K=metadata.get('K'), rgbd_frame_key=metadata['rgbd_frame_key'],
-                  camera_epoch=metadata['camera_epoch'], configuration_valid=bool(configuration_valid),
+                  camera_epoch=metadata['camera_epoch'], configuration_valid=True,
                   motion_ready=False, grasp_ready=False, robot_commands=0)
     packet['camera_geometry_valid'] = bool(packet.get('detection_valid') and
                                           any(d.get('camera_geometry_valid') for d in packet.get('detections', [])))
-    if not configuration_valid:
-        packet.update(detection_valid=False, camera_geometry_valid=False, detections=[],
-                      reason='on-disk perception configuration changed; restart required')
     packet = producer_json_value(packet)
     encode(packet)
     return packet

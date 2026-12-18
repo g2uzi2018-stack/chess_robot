@@ -34,15 +34,14 @@ class VisionNode final : public rclcpp::Node {
     exposure_us_ = declare_parameter<double>("exposure_us", 10000.0);
     gain_ = declare_parameter<double>("gain", 16.0);
 
-    // 模式不支持、曝光时间无效或不大于 0、增益无效或小于 0 时，拒绝启动。
-    // 无效数值指 NaN 或无穷大；keep、auto 模式也检查这些数值。
+    // manual 模式要求有限正曝光时间(us)和有限非负增益；keep、auto 不使用这两个值。
     if ((exposure_mode_ != "keep" && exposure_mode_ != "auto" && exposure_mode_ != "manual") ||
-        !std::isfinite(exposure_us_) || exposure_us_ <= 0 || !std::isfinite(gain_) || gain_ < 0)
+        (exposure_mode_ == "manual" && (!std::isfinite(exposure_us_) || exposure_us_ <= 0 || !std::isfinite(gain_) || gain_ < 0)))
       throw std::invalid_argument("invalid exposure_mode/exposure_us/gain");
     // 宽高、帧率和线程数须大于 0，帧数上限须不小于 0，坐标系名不能为空。
-    // 超时须为有效数值且至少 0.1 秒；任一项不满足则拒绝启动。下限依据待确认。
+    // 超时须为有限正数，单位 s；任一项不满足则拒绝启动。
     if (width_ <= 0 || height_ <= 0 || fps_ <= 0 || max_frames_ < 0 || opencv_threads < 1 ||
-        frame_id_.empty() || !std::isfinite(stale_s_) || stale_s_ < 0.1)
+        frame_id_.empty() || !std::isfinite(stale_s_) || stale_s_ <= 0)
       throw std::invalid_argument("invalid stream parameters");
     cv::setNumThreads(opencv_threads);
 

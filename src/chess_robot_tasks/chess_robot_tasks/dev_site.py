@@ -97,8 +97,7 @@ def commands(run, roles=ROLES):
         plans["gripper"] = (node("gripper", "hardware.yaml", ["enable_commands:=true"]), env)
     if "perception" in roles:
         vision_env = env.copy()
-        vision_env.update(inference_environment(ROOT), XIANGQI_RUN_DIR=str(run),
-                          XIANGQI_FEEDBACK_AUDIT=str(ROOT / ".runtime/audit/feedback.bin"))
+        vision_env.update(inference_environment(ROOT), XIANGQI_RUN_DIR=str(run))
         plans["perception"] = (["/bin/bash", str(scripts / "start_live_tracked.sh")], vision_env)
     for role in OPTIONAL_ROLES.intersection(roles):
         try:
@@ -109,8 +108,7 @@ def commands(run, roles=ROLES):
                 preview_path.write_text(yaml.safe_dump(preview, allow_unicode=True))
                 plans[role] = (node("preview", params=[f"config_file:={preview_path}"]), env)
             elif role == "panel":
-                plans[role] = (node("panel", "panel.yaml", ["bind_address:=127.0.0.1", "enable_control:=false",
-                                               "enable_arm_control:=false", "allow_hardware:=false"]), env)
+                plans[role] = (node("panel", "panel.yaml", ["bind_address:=127.0.0.1", "enable_control:=false"]), env)
             else:
                 plans[role] = (["/bin/bash", str(scripts / "start_tracking_renderer.sh")], env)
         except (OSError, RuntimeError, ValueError, LookupError, yaml.YAMLError) as error:

@@ -155,5 +155,7 @@ TEST(Config, RejectsUnsupportedTransportConfig) {
   EXPECT_THROW(tcp_transport("",60000,150),std::invalid_argument);
   EXPECT_THROW(tcp_transport("127.0.0.1",0,150),std::invalid_argument);
   EXPECT_THROW(tcp_transport("127.0.0.1",60000,0),std::invalid_argument);
+  EXPECT_NO_THROW(tcp_transport("127.0.0.1",60000,1));
+  EXPECT_NO_THROW(tcp_transport("127.0.0.1",60000,1001));
   EXPECT_THROW(mock_transport(1001),std::invalid_argument);
 }

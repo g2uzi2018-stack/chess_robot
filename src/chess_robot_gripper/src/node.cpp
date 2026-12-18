@@ -21,7 +21,7 @@ class GripperNode final : public rclcpp::Node {
 public:
   // 读取启动参数，建立 ROS 接口，再启动后台轮询；此处不发送设备动作。
   GripperNode() : Node("gripper_node") {
-    auto backend = declare_parameter<std::string>("backend", "mock");
+    auto backend = declare_parameter<std::string>("backend", "tcp_rtu");
     simulated_ = backend == "mock";
     enabled_ = declare_parameter<bool>("enable_commands", false);
     max_force_ = declare_parameter<int>("max_force_percent", 30);
@@ -34,11 +34,10 @@ public:
     auto port = declare_parameter<int>("port", 60000);
     auto contact = declare_parameter<int>("mock_contact_raw", -1);
 
-    // 力上限须在 20～100%，开度容差在 0～50 原始单位。
-    // 反馈有效期须为有限的 0.1～5 s，轮询间隔 20～1000 ms，从站地址 1～247。
-    if (max_force_ < 20 || max_force_ > 100 || tolerance_ < 0 || tolerance_ > 50 ||
-        !std::isfinite(freshness_) || freshness_ < .1 || freshness_ > 5 ||
-        period < 20 || period > 1000 || slave < 1 || slave > 247)
+    // 力上限 20～100%，从站地址 1～247；开度容差非负，反馈有效期(s)和轮询间隔(ms)须为正数。
+    if (max_force_ < 20 || max_force_ > 100 || tolerance_ < 0 ||
+        !std::isfinite(freshness_) || freshness_ <= 0 ||
+        period <= 0 || slave < 1 || slave > 247)
       throw std::invalid_argument("invalid gripper configuration");
     period_ = std::chrono::milliseconds(period);
     // 仅支持模拟设备或 TCP 透传 RTU 帧；不支持标准 Modbus TCP 报文。
@@ -134,7 +133,7 @@ private:
     s.detail = detail_;
     // 发出命令后结果不确定时，保留故障锁定提示。
     if (fault_)
-      s.detail = "FAULT LATCHED; inspect device before restart. " + s.detail;
+      s.detail = "RESULT UNKNOWN; commands resume when device is confirmed idle. " + s.detail;
     return s;
   }
 
@@ -237,7 +236,7 @@ private:
         "command did not meet completion condition; no stop/open/retry was sent";
     // 同样的结果不确定条件下，提醒设备可能仍在运动或夹持。
     if (uncertain && result->command_attempted)
-      explanation += "; device may still move or hold an object; inspect before restarting";
+      explanation += "; device may still move or hold an object; commands resume when device is confirmed idle";
     detail(explanation);
     result->code = uint16_t(outcome);
     result->detail = explanation;
@@ -258,6 +257,7 @@ private:
 
   // 唯一设备工作线程：有任务就执行，空闲时只读状态，不自动初始化。
   void loop() {
+    int idle_polls = 0;
     while (!stopping_ && rclcpp::ok()) {
       std::shared_ptr<Handle> handle;
       {
@@ -265,12 +265,26 @@ private:
         handle.swap(pending_);
       }
       // 已有待执行任务时，接管并执行；否则更新空闲状态。
-      if (handle)
+      if (handle) {
+        idle_polls = 0;
         execute(handle);
-      else {
+      } else {
         try {
-          poll();
+          auto sample = poll();
+          // 连续两次独立读取得到有效、非初始化中且非运动中的设备状态后恢复接单。
+          if (fault_ && !busy_ && state().feedback_valid &&
+              sample.initialization != 2 && sample.status != 0) {
+            if (++idle_polls >= 2) {
+              detail("实测设备静止，自动解除结果不明闭锁");
+              fault_ = false;
+              idle_polls = 0;
+              RCLCPP_WARN(get_logger(), "实测设备静止，自动解除结果不明闭锁");
+            }
+          } else {
+            idle_polls = 0;
+          }
         } catch (const std::exception &e) {
+          idle_polls = 0;
           disconnect(e.what());
         }
         pause();

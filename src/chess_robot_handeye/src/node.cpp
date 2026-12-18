@@ -126,8 +126,6 @@ public:
                                  "exposure synchronization NOT certified";
     report_["physical_accuracy_verified"] = false;
     report_["production_tf_published"] = false;
-    report_["board_parameters_confirmed"] = c_.board.confirmed;
-    report_["poses_confirmed"] = c_.poses_confirmed;
     if (c_.mode == "validate") {
       try {
         he::makeBoard(c_.board);

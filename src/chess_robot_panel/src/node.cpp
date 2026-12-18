@@ -13,11 +13,10 @@
 #include <chrono>
 #include <array>
 #include <cmath>
-#include <deque>
 #include <fstream>
 #include <iomanip>
 #include <mutex>
-#include <map>
+#include <limits>
 #include <random>
 #include <regex>
 #include <sstream>
@@ -66,9 +65,7 @@ public:
     bind_ = declare_parameter<std::string>("bind_address", "127.0.0.1");
     port_ = declare_parameter<int>("port", 8089);
     enabled_ = declare_parameter<bool>("enable_control", false);
-    enable_arm_control_ = declare_parameter<bool>("enable_arm_control", false);
-    hardware_ = declare_parameter<bool>("allow_hardware", false);
-    arm_profile_ = declare_parameter<std::string>("arm_profile", "roundtrip_low");
+    arm_profile_ = declare_parameter<std::string>("arm_profile", "low");
     arm_max_delta_deg_ = declare_parameter<double>("arm_max_delta_deg", 10.0);
     arm_timeout_ = declare_parameter<double>("arm_timeout_sec", 10.0);
     force_ = declare_parameter<int>("default_force_percent", 20);
@@ -100,11 +97,14 @@ public:
 
     subscription_ = create_subscription<GripperState>("/gripper/state", rclcpp::QoS(1), [this](GripperState::ConstSharedPtr msg) {
       std::lock_guard<std::mutex> lock(mutex_);
+      if (!fresh()) idle_since_ = {};
       state_ = *msg; received_ = true; received_at_ = Clock::now();
       const auto &stamp = msg->header.stamp;
       const double published = double(stamp.sec) + double(stamp.nanosec) * 1e-9;
       const double delay = now().seconds() - published;
       message_delay_ = published > 0 && std::isfinite(delay) && delay >= -.25 ? std::max(0., delay) : -1.;
+      if (gripper_busy() || !fresh())
+        idle_since_ = {};
     });
 
     arm_state_sub_ = create_subscription<ArmState>("/arm/state", rclcpp::QoS(20), [this](ArmState::ConstSharedPtr msg) {
@@ -127,6 +127,9 @@ public:
         arm_phase_ = "unknown";
         arm_detail_ = "结果未知；不会自动重试，机械臂未必已停止。请检查实物及驱动。";
       }
+      // 未知结果仅限制当前面板；连续新鲜空闲反馈满 2 s 后恢复接单。
+      recover_unknown(active_, phase_, detail_, idle_since_, fresh() && !gripper_busy());
+      recover_unknown(arm_active_, arm_phase_, arm_detail_, arm_idle_since_, arm_fresh() && !arm_state_.busy);
     });
   }
 
@@ -214,9 +217,24 @@ private:
 
   bool fresh() const { return received_ && state_.feedback_valid && age() >= 0 && age() <= freshness_; }
 
+  static void recover_unknown(bool &active, const std::string &phase, std::string &detail,
+                              Clock::time_point &idle_since, bool idle) {
+    if (!active || phase != "unknown" || !idle) {
+      idle_since = {};
+      return;
+    }
+    const auto now = Clock::now();
+    if (idle_since == Clock::time_point{}) idle_since = now;
+    if (now - idle_since >= std::chrono::seconds(2)) {
+      active = false;
+      detail = "结果未知，已按设备空闲恢复接单";
+      idle_since = {};
+    }
+  }
+
   bool parse_joints(const JointState &msg, std::array<double,6> &output_positions, std::array<double,6> &output_velocities) {
     if (msg.header.frame_id != "base_link") return false;
-    if (msg.name.size() != 6 || msg.position.size() != 6 || msg.velocity.size() != 6) {
+    if (msg.name.size() != 6 || msg.position.size() != 6) {
       return false;
     }
     std::array<bool, 6> found{};
@@ -237,8 +255,8 @@ private:
       found[idx] = true;
 
       const double p = msg.position[i];
-      const double v = msg.velocity[i];
-      if (!std::isfinite(p) || !std::isfinite(v)) return false;
+      const double v = msg.velocity.size() == 6 ? msg.velocity[i] : std::numeric_limits<double>::quiet_NaN();
+      if (!std::isfinite(p)) return false;
 
       positions[idx] = p;
       velocities[idx] = v;
@@ -251,142 +269,45 @@ private:
     return true;
   }
 
-  struct ArmFrame { ArmState message; Clock::time_point received; };
-  struct JointFrame {
-    builtin_interfaces::msg::Time stamp;
-    std::array<double,6> positions{}, velocities{};
-    Clock::time_point received;
-    bool valid = false;
-  };
-  static int64_t stamp_key(const builtin_interfaces::msg::Time &stamp) {
-    return int64_t(stamp.sec)*1000000000LL+stamp.nanosec;
-  }
-  bool source_stamp_valid(const builtin_interfaces::msg::Time &stamp) {
-    if(stamp.sec<0 || stamp.nanosec>=1000000000u || stamp_key(stamp)<=0) return false;
-    const double age=now().seconds()-(double(stamp.sec)+double(stamp.nanosec)*1e-9);
-    return std::isfinite(age) && age>=0. && age<=1.;
-  }
-  void invalidate_pair() {
-    // Recovery requires a new complete pair; a safe message on one channel
-    // cannot revive positions acquired before an unsafe observation.
-    have_arm_pair_=false;joints_valid_=false;recovery_required_=true;
-    recovery_source_floor_=now().nanoseconds();
-    pending_arms_.clear();pending_joints_.clear();
-  }
-  bool arm_payload_safe(const ArmState &message) const {
-    return message.header.frame_id=="base_link" && message.feedback_fresh &&
-      message.reference_valid && message.controller_mode==5 && !message.busy;
-  }
-  static bool velocities_stationary(const std::array<double,6> &speeds) {
-    for(double speed:speeds) if(!std::isfinite(speed) || std::abs(speed)>.002) return false;
-    return true;
-  }
-  void pair_frame(int64_t key) {
-    auto arm=pending_arms_.find(key);auto joints=pending_joints_.find(key);
-    if(arm==pending_arms_.end() || joints==pending_joints_.end() || key<=recovery_source_floor_ || !joints->second.valid ||
-       !arm_payload_safe(arm->second.message) || !velocities_stationary(joints->second.velocities) ||
-       (have_arm_pair_ && key<=stamp_key(arm_stamp_))) return;
-    arm_state_=arm->second.message;arm_stamp_=arm_state_.header.stamp;
-    joint_stamp_=joints->second.stamp;
-    joint_positions_=joints->second.positions;joint_velocities_=joints->second.velocities;
-    arm_received_at_=arm->second.received;joints_received_at_=joints->second.received;
-    joints_valid_=true;have_arm_pair_=true;recovery_required_=false;
-  }
   void receive_arm(const ArmState &message) {
-    const bool had_arm=arm_received_;arm_received_=true;
-    const auto key=stamp_key(message.header.stamp);
-    latest_arm_timing_valid_=source_stamp_valid(message.header.stamp) && key>latest_arm_key_;
-    if(!latest_arm_timing_valid_) { invalidate_pair();return; }
-    const bool identity_changed=had_arm && (message.simulated!=latest_arm_state_.simulated || message.backend!=latest_arm_state_.backend);
-    latest_arm_key_=key;latest_arm_state_=message;
-    if(identity_changed) invalidate_pair();
-    if(!arm_payload_safe(message)) { invalidate_pair();return; }
-    pending_arms_[key]={message,Clock::now()};pair_frame(key);
-    while(pending_arms_.size()>32) pending_arms_.erase(pending_arms_.begin());
+    if (!arm_fresh()) arm_idle_since_ = {};
+    arm_received_ = true;
+    arm_state_ = message;
+    if (message.busy || !arm_fresh())
+      arm_idle_since_ = {};
   }
+
   void receive_joints(const JointState &message) {
-    joints_received_=true;
-    const auto key=stamp_key(message.header.stamp);
-    latest_joints_timing_valid_=source_stamp_valid(message.header.stamp) && key>latest_joint_key_;
-    if(!latest_joints_timing_valid_) { invalidate_pair();return; }
-    latest_joint_key_=key;
-    JointFrame frame;frame.stamp=message.header.stamp;frame.received=Clock::now();
-    frame.valid=parse_joints(message,frame.positions,frame.velocities);
-    latest_joints_valid_=frame.valid;latest_joint_velocities_=frame.velocities;
-    if(!frame.valid || !velocities_stationary(frame.velocities)) { invalidate_pair();return; }
-    pending_joints_[key]=frame;pair_frame(key);
-    while(pending_joints_.size()>32) pending_joints_.erase(pending_joints_.begin());
-  }
-  bool pair_lag_valid() const {
-    // Keep the last genuine exact pair across callback ordering, but fail
-    // closed when either stream advances without a pair for more than 100ms.
-    return have_arm_pair_ && latest_arm_timing_valid_ && latest_joints_timing_valid_ && latest_joints_valid_ &&
-      std::max(latest_arm_key_,latest_joint_key_)-stamp_key(arm_stamp_)<=100000000LL;
-  }
-  bool arm_stamps_match() const {
-    return arm_received_ && joints_received_ && joints_valid_ && pair_lag_valid() &&
-           arm_state_.header.frame_id == "base_link" &&
-           arm_stamp_.sec == joint_stamp_.sec &&
-           arm_stamp_.nanosec == joint_stamp_.nanosec;
+    joints_received_ = true;
+    joints_valid_ = parse_joints(message, joint_positions_, joint_velocities_);
+    joint_stamp_ = message.header.stamp;
   }
 
   double arm_feedback_age() const {
-    if (!arm_received_ || !joints_received_ || !joints_valid_ || !arm_stamps_match()) return -1.0;
-    const double published = double(arm_stamp_.sec) + double(arm_stamp_.nanosec) * 1e-9;
-    if (published <= 0.0) return -1.0;
-    const double current_time = const_cast<Panel*>(this)->now().seconds();
-    const double age = current_time - published;
-    if (!std::isfinite(age) || age < 0.0) return -1.0;
-    const double arm_elapsed = std::chrono::duration<double>(Clock::now() - arm_received_at_).count();
-    const double joints_elapsed = std::chrono::duration<double>(Clock::now() - joints_received_at_).count();
-    if (arm_elapsed > 1.0 || joints_elapsed > 1.0) return -1.0;
-    return std::max(0.0, age);
+    if (!arm_received_) return -1.0;
+    const auto &stamp = arm_state_.header.stamp;
+    const double published = double(stamp.sec) + double(stamp.nanosec) * 1e-9;
+    const double age = const_cast<Panel*>(this)->now().seconds() - published;
+    return published > 0 && std::isfinite(age) && age >= 0 ? age : -1.0;
   }
 
   bool arm_fresh() const {
     const double age = arm_feedback_age();
-    return age >= 0.0 && age <= 1.0;
+    return arm_state_.feedback_fresh && age >= 0.0 && age <= 1.0;
   }
 
-  bool arm_stationary() const {
-    if (!joints_valid_ || !latest_joints_valid_) return false;
-    for (int i = 0; i < 6; ++i) {
-      if (std::abs(joint_velocities_[i]) > 0.002 || std::abs(latest_joint_velocities_[i]) > 0.002) return false;
-    }
-    return true;
+  bool gripper_busy() const {
+    return state_.busy || state_.initialization == 2 ||
+      (state_.initialization == 1 && state_.grip_status == 0);
   }
 
   std::string arm_blocked() const {
     if (!enabled_) return "面板控制未启用";
-    if (!enable_arm_control_) return "面板机械臂控制未启用";
-    if (active_) return "夹爪指令执行中，禁止操作机械臂";
-    if (received_ && (state_.busy || state_.initialization == 2 || (state_.initialization == 1 && state_.grip_status == 0))) return "夹爪忙碌，禁止操作机械臂";
-    if (!arm_received_ || !joints_received_) return "等待机械臂状态及关节反馈";
-    if (!latest_arm_timing_valid_ || !latest_joints_timing_valid_) return "机械臂最新反馈时间戳无效或回退";
-    if (!latest_joints_valid_) return "机械臂关节数据无效(须含joint1..joint6)";
-    if (latest_arm_state_.header.frame_id != "base_link") return "机械臂坐标系无效";
-    if (!latest_arm_state_.feedback_fresh) return "机械臂底层反馈未刷新";
-    if (!latest_arm_state_.reference_valid) return "机械臂参考原点无效";
-    if (!latest_arm_state_.simulated && !hardware_) return "当前面板仅允许模拟设备";
-    if (latest_arm_state_.controller_mode != 5) return "机械臂控制器尚未就绪或未停稳";
-    if (latest_arm_state_.busy) return "机械臂忙碌";
-    for(double speed:latest_joint_velocities_)
-      if(std::abs(speed)>.002) return "机械臂未静止(关节速度>0.002rad/s)";
-    if (latest_arm_state_.simulated != arm_state_.simulated || latest_arm_state_.backend != arm_state_.backend) return "机械臂数据源已变化，等待同步反馈";
-    if (!pair_lag_valid()) return "机械臂状态与关节反馈尚未同步";
-    if (!joints_valid_) return "机械臂关节数据无效(须含joint1..joint6)";
-    if (arm_stamp_.sec != joint_stamp_.sec || arm_stamp_.nanosec != joint_stamp_.nanosec)
-      return "机械臂状态与关节时间戳不匹配";
-    const double age = arm_feedback_age();
-    if (age < 0.0) return "机械臂时间戳无效或接收超时";
-    if (age > 1.0) return "机械臂反馈过期(>1s)";
-    if (!arm_state_.feedback_fresh) return "机械臂底层反馈未刷新";
+    if (active_ || (received_ && gripper_busy())) return "夹爪指令执行中，禁止操作机械臂";
+    if (!arm_fresh()) return "等待新鲜机械臂反馈(≤1s)";
     if (!arm_state_.reference_valid) return "机械臂参考原点无效";
-    if (!arm_state_.simulated && !hardware_) return "当前面板仅允许模拟设备";
-      if (arm_state_.controller_mode != 5) return "机械臂控制器尚未就绪或未停稳";
-    if (!arm_stationary()) return "机械臂未静止(关节速度>0.002rad/s)";
-    if (arm_active_) return arm_phase_ == "unknown" ? "上一机械臂指令结果未知，请检查设备" : "机械臂指令执行中";
-    if (arm_state_.busy) return "机械臂忙碌";
+    if (arm_state_.busy || arm_active_) return "机械臂指令执行中";
+    if (!joints_valid_) return "等待有效关节位置";
     if (!arm_client_->action_server_is_ready()) return "机械臂 MoveJoints Action 服务未就绪";
     return "";
   }
@@ -394,11 +315,9 @@ private:
   std::string blocked(bool initialize) const {
     if (!enabled_) return "面板控制未启用";
     if (arm_active_) return "机械臂指令执行中，禁止操作夹爪";
-    if (arm_received_ && (recovery_required_ || !latest_arm_timing_valid_)) return "机械臂反馈无效，等待新的完整安全反馈";
-    if (arm_received_ && (arm_state_.busy || latest_arm_state_.busy)) return "机械臂忙碌，禁止操作夹爪";
+    if (arm_received_ && arm_state_.busy) return "机械臂忙碌，禁止操作夹爪";
     if (!received_) return "等待夹爪状态";
     if (!state_.connected || !fresh()) return "夹爪断线或反馈过期";
-    if (!state_.simulated && !hardware_) return "当前面板仅允许模拟设备";
     if (!state_.commands_enabled) return "夹爪驱动禁止命令，请检查配置或故障状态";
     if (active_) return phase_ == "unknown" ? "上一指令结果未知，请检查设备" : "指令执行中";
     if (state_.busy || state_.initialization == 2 ||
@@ -431,45 +350,41 @@ private:
     std::ostringstream o;
     const bool can_move = arm_blocked().empty();
     const double age = arm_feedback_age();
-    const bool stamps_match = arm_stamps_match();
     const bool fresh = arm_fresh();
-    const bool stationary = arm_stationary();
 
     o << "{\"received\":" << boolean(arm_received_ && joints_received_)
       << ",\"fresh\":" << boolean(fresh)
-      << ",\"matched\":" << boolean(stamps_match)
-      << ",\"joints_valid\":" << boolean(joints_valid_ && latest_joints_valid_)
-      << ",\"simulated\":" << boolean(latest_arm_state_.simulated)
-      << ",\"reference_valid\":" << boolean(have_arm_pair_ && arm_state_.reference_valid && latest_arm_state_.reference_valid)
-      << ",\"feedback_fresh\":" << boolean(have_arm_pair_ && arm_state_.feedback_fresh && latest_arm_state_.feedback_fresh)
-      << ",\"controller_mode\":" << latest_arm_state_.controller_mode
-      << ",\"idle_stationary\":" << boolean(stationary)
+      << ",\"joints_valid\":" << boolean(joints_valid_)
+      << ",\"simulated\":" << boolean(arm_state_.simulated)
+      << ",\"reference_valid\":" << boolean(arm_state_.reference_valid)
+      << ",\"feedback_fresh\":" << boolean(arm_state_.feedback_fresh)
+      << ",\"controller_mode\":" << arm_state_.controller_mode
       << ",\"feedback_age_sec\":" << age
-      << ",\"busy\":" << boolean(arm_state_.busy || latest_arm_state_.busy)
+      << ",\"busy\":" << boolean(arm_state_.busy)
       << ",\"can_move\":" << boolean(can_move)
       << ",\"action_ready\":" << boolean(arm_client_->action_server_is_ready())
       << ",\"blocked_reason\":" << quote(arm_blocked())
-      << ",\"header_stamp\":{\"sec\":" << arm_stamp_.sec << ",\"nanosec\":" << arm_stamp_.nanosec << "}"
+      << ",\"header_stamp\":{\"sec\":" << arm_state_.header.stamp.sec << ",\"nanosec\":" << arm_state_.header.stamp.nanosec << "}"
       << ",\"joint_names\":[\"joint1\",\"joint2\",\"joint3\",\"joint4\",\"joint5\",\"joint6\"]"
       << ",\"positions_rad\":[";
     for (int i = 0; i < 6; ++i) {
       if (i > 0) o << ",";
-      if (joints_valid_ && latest_joints_valid_) o << std::fixed << std::setprecision(6) << joint_positions_[i];
+      if (joints_valid_) o << std::fixed << std::setprecision(6) << joint_positions_[i];
       else o << "0.0";
     }
     o << "],\"positions_deg\":[";
     for (int i = 0; i < 6; ++i) {
       if (i > 0) o << ",";
-      if (joints_valid_ && latest_joints_valid_) o << std::fixed << std::setprecision(3) << (joint_positions_[i] * 180.0 / M_PI);
+      if (joints_valid_) o << std::fixed << std::setprecision(3) << (joint_positions_[i] * 180.0 / M_PI);
       else o << "0.0";
     }
     o << "],\"velocities_rad_s\":[";
     for (int i = 0; i < 6; ++i) {
       if (i > 0) o << ",";
-      if (joints_valid_ && latest_joints_valid_) o << std::fixed << std::setprecision(6) << joint_velocities_[i];
-      else o << "0.0";
+      if (joints_valid_ && std::isfinite(joint_velocities_[i])) o << std::fixed << std::setprecision(6) << joint_velocities_[i];
+      else o << "null";
     }
-    o << "],\"detail\":" << quote(latest_arm_state_.diagnostic)
+    o << "],\"detail\":" << quote(arm_state_.diagnostic)
       << "}";
     return o.str();
   }
@@ -486,8 +401,7 @@ private:
   std::string arm_snapshot() const {
     std::ostringstream o;
     o << "{\"server_id\":" << quote(server_id_)
-      << ",\"enable_arm_control\":" << boolean(enable_arm_control_)
-      << ",\"allow_hardware\":" << boolean(hardware_)
+      << ",\"control_enabled\":" << boolean(enabled_)
       << ",\"can_move\":" << boolean(arm_blocked().empty())
       << ",\"blocked_reason\":" << quote(arm_blocked())
       << ",\"arm\":" << arm_json()
@@ -500,8 +414,7 @@ private:
   std::string snapshot() const {
     std::ostringstream o;
     o << "{\"server_id\":" << quote(server_id_) << ",\"control_enabled\":" << boolean(enabled_)
-      << ",\"enable_arm_control\":" << boolean(enable_arm_control_)
-      << ",\"allow_hardware\":" << boolean(hardware_)
+
       << ",\"action_ready\":" << boolean(client_->action_server_is_ready())
       << ",\"can_initialize\":" << boolean(blocked(true).empty())
       << ",\"can_move\":" << boolean(blocked(false).empty())
@@ -563,10 +476,10 @@ private:
     }
     const auto why = blocked(initialize);
     if (!why.empty()) return error(http::status::conflict, why);
-    // Bound the lifetime request ledger without evicting IDs and permitting later replay.
-    if (requests_.size() >= 4096) return error(http::status::service_unavailable, "会话请求已满，请在设备空闲时重启面板");
+    // 网页每次生成新 UUID；旧记录满时清空，继续接单。
+    if (requests_.size() >= 4096) requests_.clear();
     requests_[id] = signature;
-    request_id_ = id; active_ = true; phase_ = "sending"; code_ = -1; attempted_ = false;
+    request_id_ = id; idle_since_ = {}; active_ = true; phase_ = "sending"; code_ = -1; attempted_ = false;
     detail_ = "请求已登记，等待夹爪接受";
     deadline_ = Clock::now() + std::chrono::milliseconds(int((timeout_ + 3.) * 1000));
     GripperAction::Goal goal;
@@ -583,18 +496,23 @@ private:
     options.result_callback = [this, id](const GripperHandle::WrappedResult &result) {
       std::lock_guard<std::mutex> guard(mutex_);
       if (id != request_id_) return;
-      if (!result.result) { phase_ = "unknown"; detail_ = "未收到有效结果，请检查设备"; return; }
+      if (!result.result) {
+        phase_ = "unknown";
+        if (active_) detail_ = "未收到有效结果，请检查设备";
+        return;
+      }
       const auto &r = *result.result;
       code_ = r.code; attempted_ = r.command_attempted;
       const bool uncertain = attempted_ && (code_ == 14 || code_ == 15 || code_ == 16);
       const bool success = result.code == rclcpp_action::ResultCode::SUCCEEDED && code_ <= 2;
       phase_ = uncertain ? "unknown" : (success ? "succeeded" : "failed");
-      active_ = uncertain;
+      active_ = uncertain && active_;
       if (code_ == 12) detail_ = "驱动检测到接触，未到目标开度；请目视判断是否夹住。";
       else if (code_ == 1) detail_ = "已到指定开度；是否夹住激光笔请目视确认。";
       else if (code_ == 0) detail_ = "初始化已确认。";
       else detail_ = r.detail;
-      if (uncertain) detail_ = "执行结果不确定，夹爪未必已停止；请检查实物及驱动。 " + detail_;
+      if (uncertain) detail_ = (active_ ? "执行结果不确定，夹爪未必已停止；请检查实物及驱动。 " :
+        "结果未知，已按设备空闲恢复接单。 ") + detail_;
     };
     try { client_->async_send_goal(goal, options); }
     catch (const std::exception &e) { phase_ = "unknown"; detail_ = std::string("发送结果未知，不重试：") + e.what(); }
@@ -669,12 +587,12 @@ private:
       return error(http::status::bad_request, msg.str());
     }
 
-    if (requests_.size() >= 4096)
-      return error(http::status::service_unavailable, "会话请求已满，请在设备空闲时重启面板");
+    if (requests_.size() >= 4096) requests_.clear();
 
     requests_[id] = signature;
     arm_request_id_ = id;
     arm_active_ = true;
+    arm_idle_since_ = {};
     arm_phase_ = "sending";
     arm_code_ = -1;
     arm_attempted_ = false;
@@ -711,27 +629,23 @@ private:
       if (id != arm_request_id_) return;
       if (!result.result) {
         arm_phase_ = "unknown";
-        arm_detail_ = "未收到有效机械臂结果，请检查设备";
-        arm_active_ = true;
+        if (arm_active_) arm_detail_ = "未收到有效机械臂结果，请检查设备";
         return;
       }
       const auto &r = *result.result;
       arm_code_ = r.code;
       arm_attempted_ = r.executed;
-      if (arm_phase_ == "unknown") {
-        arm_detail_ = "收到迟到结果，仍保持锁定；请检查设备后在空闲时重启面板。 " + r.detail;
-        return;
-      }
       const bool success = (result.code == rclcpp_action::ResultCode::SUCCEEDED && r.code == 1);
       const bool uncertain = !success && (r.code == 19 || (r.executed && (r.code == 13 || r.code == 16)));
       arm_phase_ = uncertain ? "unknown" : (success ? "succeeded" : "failed");
-      arm_active_ = uncertain;
+      arm_active_ = uncertain && arm_active_;
       if (success) {
         arm_detail_ = r.detail.empty() ? "关节运动完成。" : r.detail;
       } else {
         arm_detail_ = r.detail.empty() ? ("机械臂执行失败，返回码: " + std::to_string(r.code)) : r.detail;
         if (uncertain) {
-          arm_detail_ = "执行结果不确定，机械臂未必已停止；请检查实物及驱动。 " + arm_detail_;
+          arm_detail_ = (arm_active_ ? "执行结果不确定，机械臂未必已停止；请检查实物及驱动。 " :
+            "结果未知，已按设备空闲恢复接单。 ") + arm_detail_;
         }
       }
     };
@@ -749,27 +663,21 @@ private:
   }
 
   std::string bind_, web_root_, server_id_, request_id_, phase_ = "idle", detail_;
-  std::string arm_request_id_, arm_phase_ = "idle", arm_detail_, arm_profile_ = "roundtrip_low";
+  std::string arm_request_id_, arm_phase_ = "idle", arm_detail_, arm_profile_ = "low";
   int port_, force_, max_force_, open_, close_, step_, code_ = -1;
   int arm_code_ = -1, arm_joint_index_ = -1;
   double arm_target_deg_ = 0.0, arm_max_delta_deg_ = 10.0, arm_timeout_ = 10.0;
-  bool enabled_, enable_arm_control_ = false, hardware_, received_ = false, active_ = false, attempted_ = false;
+  bool enabled_, received_ = false, active_ = false, attempted_ = false;
   bool arm_received_ = false, joints_received_ = false, joints_valid_ = false, arm_active_ = false, arm_attempted_ = false;
   double timeout_, freshness_, message_delay_ = -1.;
   GripperState state_;
   ArmState arm_state_;
-  // Raw safety observations are independent of the retained coherent pair.
-  ArmState latest_arm_state_;
-  bool recovery_required_=false,have_arm_pair_=false,latest_arm_timing_valid_=false,latest_joints_timing_valid_=false,latest_joints_valid_=false;
-  int64_t latest_arm_key_=0,latest_joint_key_=0,recovery_source_floor_=0;
-  std::array<double,6> latest_joint_velocities_{};
-  std::map<int64_t,ArmFrame> pending_arms_;
-  std::map<int64_t,JointFrame> pending_joints_;
-  builtin_interfaces::msg::Time arm_stamp_, joint_stamp_;
+  builtin_interfaces::msg::Time joint_stamp_;
   std::array<double, 6> joint_positions_{};
   std::array<double, 6> joint_velocities_{};
   Clock::time_point received_at_, deadline_;
-  Clock::time_point arm_received_at_, joints_received_at_, arm_deadline_;
+  Clock::time_point arm_deadline_;
+  Clock::time_point idle_since_{}, arm_idle_since_{};
   std::mutex mutex_;
   std::unordered_map<std::string, std::string> requests_;
   rclcpp_action::Client<GripperAction>::SharedPtr client_;

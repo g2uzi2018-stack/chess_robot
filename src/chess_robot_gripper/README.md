@@ -28,16 +28,16 @@ ROS 2 Humble / C++17。`gripper_node` 只控制夹爪，不使能、停止或移
 source /opt/ros/humble/setup.bash
 colcon --log-base build/colcon_logs build --build-base build/ros --install-base install/dev --base-paths src --packages-up-to chess_robot_gripper
 source install/dev/local_setup.bash
-# 默认 launch 使用 mock.yaml，只产生模拟反馈，允许模拟命令。
+# 默认 launch 使用 hardware.yaml，真实设备只读（enable_commands=false）。
 ros2 launch chess_robot_gripper gripper.launch.py
-# 真实设备只读（hardware.yaml 的 enable_commands=false）。
+# 显式模拟配置，只产生模拟反馈，允许模拟命令。
 ros2 launch chess_robot_gripper gripper.launch.py \
-  config:=$(ros2 pkg prefix --share chess_robot_gripper)/config/hardware.yaml
+  config:=$(ros2 pkg prefix --share chess_robot_gripper)/config/mock.yaml
 ```
 
-直接 `ros2 run chess_robot_gripper gripper_node` 默认 mock 且禁止命令。
+直接 `ros2 run chess_robot_gripper gripper_node` 默认 tcp_rtu 且禁止命令，须提供有效的设备 IPv4 地址。
 需实际控制时，复制 hardware.yaml 为现场配置、确认机械臂静止及夹爪空间，再显式设置
-`enable_commands: true`。所有参数均为启动参数，运行时修改会被拒绝。
+`enable_commands: true`。所有参数均为启动参数，运行时修改会被拒绝。轮询周期和 I/O 超时（ms）、开度容差（原始单位）须为正数，反馈有效期（s）须为有限正数。
 
 ## 接口与单位
 
@@ -92,7 +92,7 @@ ros2 action send_goal /gripper/command chess_robot_interface/action/MoveGripper 
 - 到位必须满足位置误差（默认5原始单位）。夹持必须有指令后的状态/位置变化；旧的held
   标志不能直接满足新的抓取任务。未观察到变化会超时，需检查而不是猜测成功。
 - 不自动重放失败写命令。发命令后超时、通信失败或关闭时锁定新命令，继续只读监测。
-  现场检查已停止/物体状态后重启节点；重启不会使夹爪自动运动。
+  空闲轮询连续两次取得新鲜有效且非运动、非初始化中反馈后自动恢复接单，旧动作保持结果未知。
   空夹、非预期接触、掉落返回业务失败；新鲜静止反馈可允许显式的新任务，例如张开恢复。
 - **取消明确拒绝**：当前手册没有可独立验证的停止寄存器。Action超时、客户端断线、
   节点退出均不保证物理停止，也不会自动张开、掉电或修改机械臂状态。

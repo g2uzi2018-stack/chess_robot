@@ -32,7 +32,7 @@ class SwitchBase(FixtureBase):
 def locked():
     base = SwitchBase()
     state = SceneState(base=base)
-    feedback = FeedbackWindow()
+    feedback = FeedbackWindow(stationary_rad_s=.01)
     for i in range(65):
         p = packet(i); now = p['stamp_ns']+30_000_000
         feed(feedback, now); state.process(p, now, feedback, True, 'controller-one')
@@ -70,7 +70,7 @@ class ReviewFixTests(unittest.TestCase):
         self.assertEqual(state.observation.snapshot, snapshot)
 
     def test_invalid_frame_wrong_identity_rejects_before_sequence_commit(self):
-        s = SceneState(base=FixtureBase()); f = FeedbackWindow(); now = T+30_000_000; feed(f, now)
+        s = SceneState(base=FixtureBase()); f = FeedbackWindow(stationary_rad_s=.01); now = T+30_000_000; feed(f, now)
         p = packet(); p.update(detection_valid=False, camera_geometry_valid=False, detections=[], identity=[['a','b','c']])
         with self.assertRaises(wire.ContractError):s.process(p, now, f, True, 'controller-one')
         self.assertIsNone(s.guard.epoch)
@@ -87,7 +87,7 @@ class ReviewFixTests(unittest.TestCase):
 
     def test_live_stage_types_reject_before_state_mutation(self):
         for value in (['abc'], {'geometry_stage':'bad'}, {'analysis':None}, {'tracking':float('inf')}):
-            s = SceneState(base=FixtureBase()); f = FeedbackWindow(); now = T+30_000_000; feed(f, now)
+            s = SceneState(base=FixtureBase()); f = FeedbackWindow(stationary_rad_s=.01); now = T+30_000_000; feed(f, now)
             p = packet(); p['live_stage_ms'] = value
             with self.assertRaises(wire.ContractError):s.process(p, now, f, True, 'controller-one')
             self.assertIsNone(s.guard.epoch)
@@ -123,14 +123,14 @@ class ReviewFixTests(unittest.TestCase):
         self.assertEqual(s.observation.snapshot, old)
 
     def test_image_must_itself_follow_settle_interval(self):
-        f = FeedbackWindow()
+        f = FeedbackWindow(stationary_rad_s=.01)
         for i in range(13):
             t = T+i*50_000_000; f.ingest(t, arm(), joint(), t, 'controller-one')
         self.assertFalse(f.at(T+100_000_000, T+600_000_000)['ok'])
         self.assertTrue(f.at(T+600_000_000, T+600_000_000)['ok'])
 
     def test_latest_feedback_must_also_have_matured(self):
-        f = FeedbackWindow()
+        f = FeedbackWindow(stationary_rad_s=.01)
         for i in range(11):
             t = T+i*50_000_000; f.ingest(t, arm(), joint(), t, 'controller-one')
         self.assertFalse(f.at(T+600_000_000, T+600_000_000)['ok'])
@@ -177,8 +177,7 @@ class ReviewFixTests(unittest.TestCase):
                 else:
                     code += "from test_node_split import FixtureBase;n.BaseGeometry=FixtureBase\n"
                 code += "n.rclpy.spin=lambda node:(_ for _ in ()).throw(RuntimeError('injected spin failure'));n.main()"
-                env = dict(os.environ, ROS_DOMAIN_ID='121', ROS_LOCALHOST_ONLY='1', XIANGQI_RUN_DIR=tmp,
-                           XIANGQI_FEEDBACK_AUDIT=str(Path(tmp)/'no-real-audit'))
+                env = dict(os.environ, ROS_DOMAIN_ID='121', ROS_LOCALHOST_ONLY='1', XIANGQI_RUN_DIR=tmp)
                 completed = subprocess.run([sys.executable,'-c',code], env=env, capture_output=True, text=True, timeout=4)
                 self.assertNotEqual(completed.returncode, 0)
                 self.assertIn('spin', completed.stdout+completed.stderr)

@@ -122,7 +122,7 @@ class Session:
         if gateway:
             args += ['-p', 'backend:=tcp_rtu', '-p', 'host:=127.0.0.1', '-p', f'port:={gateway.server_address[1]}']
         else:
-            args += ['-p', f'mock_contact_raw:={contact}']
+            args += ['-p', 'backend:=mock', '-p', f'mock_contact_raw:={contact}']
         Path('runs/gripper-integration').mkdir(exist_ok=True)
         self.log = open(f'runs/gripper-integration/node-{Session.counter}.log', 'w')
         self.process = subprocess.Popen(args, stdout=self.log, stderr=subprocess.STDOUT)
@@ -232,9 +232,13 @@ def run():
             assert result.command_attempted and not result.simulated
             assert g.writes == [[0x101,20],[0x103,0]], g.writes
             if code in (14,15):
-                s.until(lambda: s.states[-1].feedback_valid and not s.states[-1].commands_enabled)
-                assert not s.states[-1].commands_enabled
-                assert not s.send().accepted
+                assert not result.final_state.commands_enabled
+                if mode == 'stall':
+                    s.until(lambda: s.states[-1].feedback_valid and not s.states[-1].commands_enabled)
+                    assert not s.send().accepted
+                    g.mode = 'normal'
+                s.until(lambda: s.states[-1].feedback_valid and s.states[-1].commands_enabled)
+                assert g.writes == [[0x101,20],[0x103,0]], g.writes
             else:
                 if code == 2:
                     g.mode = 'slow_read'

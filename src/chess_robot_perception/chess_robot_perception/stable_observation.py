@@ -2,11 +2,7 @@
 import copy
 import hashlib
 import json
-import math
-import os
 import uuid
-import struct
-from pathlib import Path
 from collections import Counter, deque
 from dataclasses import asdict, dataclass
 import numpy as np
@@ -41,13 +37,10 @@ def observation_roi(boxes,width=1280,height=720):
 
 
 class FeedbackWindow:
-    """Zero order hold inside a verified stationary interval, never timestamp renewal.
-
-    epoch must come from a passive controller sequence observer; a ROS receive
-    stamp alone cannot reveal a controller reboot hidden by the driver.
-    """
-    def __init__(self, policy=None):
+    """在实测停稳区间内保持原始反馈时间戳。"""
+    def __init__(self, policy=None, stationary_rad_s=None):
         self.p = policy or Policy()
+        self.stationary_rad_s = stationary_rad_s
         self.rows = deque(maxlen=128)
         self.start = None
         self.anchor = None
@@ -60,8 +53,6 @@ class FeedbackWindow:
         self.counters = Counter()
 
     def _break(self, reason, retire=False):
-        if self.start is not None or reason != self.reason:
-            self.generation += 1
         self.start = None
         self.anchor = None
         self.reason = reason
@@ -84,16 +75,14 @@ class FeedbackWindow:
         if t <= self.last:
             # Transport reorder and duplicate publication do not renew freshness.
             self.counters['duplicate_or_reordered'] += 1
-            if not measured_stopped(arm, joint, 0):
-                self._break('untrusted or moving feedback', True)
             return
         names = joint.get('name', [])
-        if not measured_stopped(arm, joint, 0):
-            self.last = t
-            self._break('untrusted or moving feedback', True)
-            return
         if not 0 <= (now-t)*1e-9 <= self.p.state_age_s:
             self.counters['late_feedback_callback'] += 1
+            return
+        if not measured_stopped(arm, joint, 0, self.stationary_rad_s):
+            self.last = t
+            self._break('untrusted or moving feedback')
             return
         q = np.array([joint['position'][names.index('joint'+str(i))] for i in range(1,7)])
         previous = self.rows[-1] if self.rows else None
@@ -110,11 +99,10 @@ class FeedbackWindow:
                     # Preserve historical identity and snapshot, then settle
                     # again before restoring current eligibility.
                     self.start=None;self.anchor=None;self.reason='feedback gap; pose recheck'
-            elif dq / gap > .002:
-                self._break('measured joint motion', True)
         if self.anchor is not None and np.max(np.abs(q-self.anchor)) > self.p.pose_drift_rad:
             self._break('stationary pose drift', True)
         if self.start is None:
+            self.generation += 1
             self.start = t; self.anchor = q.copy()
         self.last = t
         self.rows.append(dict(t=t, arm=copy.deepcopy(arm), joint=copy.deepcopy(joint), q=q))
@@ -137,106 +125,6 @@ class FeedbackWindow:
                     generation=self.generation, epoch=self.epoch,
                     stationary_start_ns=self.start, feedback_stamp_ns=row['t'] if row else None,
                     row=row)
-
-
-class AuditEpoch:
-    """Read only the running driver's existing rotating audit, never a TCP socket.
-
-    An open descriptor drains the old inode before following a rotation. Missing
-    audit continuity suspends qualification. Tokens identify observed epochs,
-    and are deliberately not claimed to be controller hardware boot IDs.
-    """
-    def __init__(self,path):
-        self.path=Path(path);self.stream=None;self.token=uuid.uuid4().hex
-        self.controller=None;self.host=0;self.epoch_start_ns=0;self.ok=False
-        self.q=None;self.reason='waiting for passive controller epoch evidence'
-        self.mode=None;self.controller_interval_s=None
-        self.reported_velocity_max_rad_s=None;self.differenced_velocity_max_rad_s=None
-        self.read_error=None
-
-    def qualification(self,now,max_age_s=.2):
-        """Evaluate the acquired audit timestamp at the caller's current time."""
-        age=(now-self.host)*1e-9 if self.host else None
-        if self.read_error:reason='passive controller audit read failed: '+self.read_error
-        elif not self.host:reason='passive controller audit unavailable'
-        elif age<0:reason='passive controller audit future stamped'
-        elif age>max_age_s:reason='passive controller audit stale'
-        elif not self.ok:reason='passive controller audit not stationary'
-        else:reason=None
-        return dict(ok=reason is None,reason=reason or 'passive controller audit current',
-                    feedback_stamp_ns=self.host,feedback_age_s=age,mode=self.mode,
-                    controller_timestamp_ms=self.controller,controller_interval_s=self.controller_interval_s,
-                    reported_velocity_max_rad_s=self.reported_velocity_max_rad_s,
-                    differenced_velocity_max_rad_s=self.differenced_velocity_max_rad_s)
-
-    def _reset_epoch(self):
-        self.token=uuid.uuid4().hex;self.epoch_start_ns=0
-        self.controller=None;self.host=0;self.ok=False;self.q=None
-        self.mode=None;self.controller_interval_s=None
-        self.reported_velocity_max_rad_s=None;self.differenced_velocity_max_rad_s=None
-
-    def poll(self,now):
-        try:
-            stat=self.path.stat()
-            if self.stream is None:
-                self.stream=self.path.open('rb')
-                self.stream.seek(max(0,(stat.st_size//1448-1)*1448))
-            elif stat.st_ino==os.fstat(self.stream.fileno()).st_ino and stat.st_size<self.stream.tell():
-                self.stream.seek(0);self._reset_epoch()
-            # Drain old descriptor across polls within the 512-record per-poll budget before switching inodes.
-            remaining=512
-            for _ in range(2):
-                while remaining>0:
-                    pos=self.stream.tell();raw=self.stream.read(1448)
-                    if len(raw)!=1448:self.stream.seek(pos);break
-                    remaining-=1
-                    host=struct.unpack_from('<q',raw)[0];frame=memoryview(raw)[8:]
-                    if struct.unpack_from('<H',frame)[0]!=1440 or struct.unpack_from('<Q',frame,48)[0]!=0x0123456789ABCDEF:
-                        raise ValueError('invalid existing feedback audit framing')
-                    controller=struct.unpack_from('<Q',frame,32)[0]
-                    rewound=self.controller is not None and controller<self.controller
-                    if self.controller is not None and (rewound or host-self.host>2e9 or host<self.host):
-                        self.token=uuid.uuid4().hex;self.epoch_start_ns=host
-                    if rewound:
-                        # Clear prior differencing baseline only on a genuine controller-clock restart.
-                        self.controller=None;self.q=None
-                    if not self.epoch_start_ns:self.epoch_start_ns=host
-                    if controller==self.controller:continue
-                    previous_q=self.q;previous_controller=self.controller
-                    self.controller=controller;self.host=host
-                    self.q=np.radians(struct.unpack_from('<6d',frame,432))
-                    speed=np.radians(struct.unpack_from('<6d',frame,480));mode=struct.unpack_from('<Q',frame,24)[0]
-                    self.mode=mode
-                    self.reported_velocity_max_rad_s=float(max(abs(speed))) if np.isfinite(speed).all() else None
-                    self.controller_interval_s=None;self.differenced_velocity_max_rad_s=None
-                    good=bool(mode in (4,5) and np.isfinite(self.q).all() and np.isfinite(speed).all() and max(abs(speed))<=.002)
-                    if previous_q is not None and previous_controller is not None:
-                        # Controller TimeStamp is milliseconds. Host receive gaps
-                        # include network batching and cannot measure joint speed.
-                        dt=(controller-previous_controller)*1e-3
-                        self.controller_interval_s=dt
-                        if dt>0 and np.isfinite(self.q).all() and np.isfinite(previous_q).all():
-                            self.differenced_velocity_max_rad_s=float(max(abs(self.q-previous_q))/dt)
-                        good=good and 0 < dt <= .2 and max(abs(self.q-previous_q))/dt<=.002
-                    if self.ok and not good:
-                        self.token=uuid.uuid4().hex;self.epoch_start_ns=host
-                    self.ok=bool(good)
-                fd_stat=os.fstat(self.stream.fileno())
-                if fd_stat.st_size-self.stream.tell()>=1448:break
-                if self.path.stat().st_ino==fd_stat.st_ino:break
-                next_stream=self.path.open('rb')
-                self.stream.close()
-                self.stream=next_stream
-            self.read_error=None
-            status=self.qualification(now)
-            self.reason=status['reason']
-            return status['ok']
-        except (OSError,ValueError,struct.error) as error:
-            self.read_error=str(error)
-            self.reason='passive controller audit read failed: '+self.read_error;return False
-
-    def close(self):
-        if self.stream:self.stream.close()
 
 
 def fingerprint(record, policy):

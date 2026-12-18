@@ -19,7 +19,7 @@ struct Pose {
 struct Board {
   int squares_x = 0, squares_y = 0, dictionary = -1;
   double square_m = 0, marker_m = 0;
-  bool confirmed = false, legacy = true;
+  bool legacy = true;
   std::vector<int> ids;
 };
 struct Config {
@@ -30,7 +30,7 @@ struct Config {
   std::string image = "/vision/color/image_rect",
               info = "/vision/color/camera_info", frame = "/vision/frame_info";
   std::string optical = "d405_color_optical_frame", profile = "low";
-  bool fixture = false, enabled = false, poses_confirmed = false;
+  bool fixture = false, enabled = false;
   double clearance = 0.25, dwell = 0.6, fresh = 0.1, gap = 0.1, pair = 0.025,
          speed = 0.002;
   double settle_timeout = 10, capture_timeout = 10, action_timeout = 90,

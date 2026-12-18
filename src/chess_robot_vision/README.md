@@ -43,6 +43,7 @@ ros2 launch chess_robot_vision vision.launch.py
 `vision.launch.py` 本身只加载 YAML；上述环境变量在使用 Fast DDS 时选择 XML。现有相机预览服务脚本与叠加渲染脚本也会设置该变量。
 
 直接执行 `ros2 run chess_robot_vision vision_node` 不会自动读取 YAML。代码默认值为 640×480、2 个 OpenCV 线程、曝光模式 keep；包内 YAML 选择 1280×720、4 个线程、手动曝光 25 ms 和增益 16。
+曝光时间（μs）及增益仅在 manual 模式校验和写入。帧过期时间 `stale_timeout_s` 为有限正数（s）。
 当前感知节点只接受 1280×720 输入，调整相机尺寸时需同时核对下游配置与实现。
 
 ## 3 输出与数据含义

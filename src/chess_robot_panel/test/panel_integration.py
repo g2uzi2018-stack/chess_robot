@@ -208,11 +208,11 @@ def run():
         fixture.publish_enabled = True
         idle()
         fixture.state.simulated = False
-        wait_for(lambda: not state()['can_move'])
-        assert request('/api/gripper/move', payload(position_raw=1000, force_percent=20))[0] == 409
+        wait_for(lambda: not state()['state']['simulated'])
+        assert state()['can_move']
         fixture.state.simulated = True
         idle()
-        checks.append('elapsed receive age invalidates stale state; real device guarded in mock mode')
+        checks.append('elapsed receive age invalidates stale state; enable_control permits real and simulated device feedback')
 
         fixture.delay = 4.2
         count = len(fixture.goals)

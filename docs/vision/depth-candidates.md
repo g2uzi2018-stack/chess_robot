@@ -23,7 +23,7 @@ export XIANGQI_CANDIDATE_MODE=depth_shadow
 export XIANGQI_DEPTH_CONFIG=/absolute/path/current_view.json
 ```
 
-不设置 `XIANGQI_CANDIDATE_MODE` 时，保持原 `yolo` 行为。加载缺失、非法 JSON、非法参数或缺失的多边形会报错，不会悄悄回退为全图 YOLO。配置内容的 SHA256 写入运行身份；运行中改文件会使配置资格失效，需要重启验证实例。
+不设置 `XIANGQI_CANDIDATE_MODE` 时，保持原 `yolo` 行为。加载缺失、非法 JSON、非法参数或缺失的多边形会报错，不会悄悄回退为全图 YOLO。配置内容的 SHA256 写入运行身份。配置启动时加载，编辑磁盘文件后在下次启动采用新配置。
 
 ## 必须填写的当前视角信息
 

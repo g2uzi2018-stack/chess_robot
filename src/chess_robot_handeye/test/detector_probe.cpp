@@ -48,7 +48,6 @@ int main(int argc, char **argv) {
     spec.square_m = .015;
     spec.marker_m = .01125;
     spec.legacy = true;
-    spec.confirmed = true;
     auto board = he::makeBoard(spec);
     // Native counts are diagnostics only. Pass/fail invokes the product
     // function below, not a copy of its refinement or PnP implementation.
