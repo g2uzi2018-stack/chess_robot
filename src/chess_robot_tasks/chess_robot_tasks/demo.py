@@ -120,7 +120,10 @@ def execution_blockers(config):
         if not math.isfinite(config['nominal_pick_tcp_base_z_m']):
             missing.append('finite empirically validated pick height required')
         return missing
-    missing=['unmeasured: '+k for k,v in config['measured'].items() if v is None]
+    # 非平桌标定模式：持物与叠放几何不在机械臂几何模型内，原先靠审查文件和逐段人工确认兜底；
+    # 这些确认已删除且无几何替代，因此该模式只保留规划与报告，不提供执行。
+    missing=['execution requires calibration_mode supervised_flat_table: payload/stack geometry is not modeled for other modes']
+    missing+=['unmeasured: '+k for k,v in config['measured'].items() if v is None]
     m=config['measured']
     for key in ('surface_to_nominal_tcp_base_m','surface_to_observation_tcp_base_m','stack_stability_observation_pose'):
         if m[key] is not None and (len(m[key])!=3 or not all(math.isfinite(x) for x in m[key])):

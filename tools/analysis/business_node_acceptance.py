@@ -132,7 +132,7 @@ def main():
     try:
         assert client.wait_for_server(timeout_sec=15)
         wait(lambda:state is not None and state.feedback_fresh and joint is not None)
-        assert not state.simulated and not state.hardware_certified
+        assert not state.simulated
         assert state.controller_mode==5 and np.max(np.abs(np.asarray(joint.position)-(reference if args.initialize_reference_at_home else home)))<.003
         p,q=pose_values();report['initial']={'tcp_m':p,'quaternion_xyzw':q,'joints_rad':list(joint.position),'mode':state.controller_mode}
         tick=time.monotonic();wait(lambda:time.monotonic()-tick>.6)

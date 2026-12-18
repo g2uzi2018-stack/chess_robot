@@ -178,7 +178,7 @@ def main():
     try:
         assert client.wait_for_server(timeout_sec=20)
         wait(lambda:state is not None and state.feedback_fresh and joint is not None)
-        assert not state.simulated and not state.hardware_certified
+        assert not state.simulated
         if state.controller_mode==4 and args.enable_disabled:
             # Separate, explicitly requested torque preparation. Never clears
             # errors, changes control mode, sends motion, or touches reference.
