@@ -18,15 +18,13 @@ C++17 / ROS 2 Humble。`panel_node` 在 AGX 提供浏览器界面，通过现有
 
 夹爪操作与机械臂执行互斥，机械臂反馈过期或参考无效时仍可按夹爪自身反馈操作。动作结果未知时等待有效的迟到结果，或根据对应设备持续 2 s 的新鲜空闲反馈恢复接单并提示结果未知。面板不会自动 Home、初始化、使能、清错或重发。
 
-2026-10-31 历史部署前缀为主工程 `runs/joint_panel_20261031_01/install`；配置与回滚副本位于该目录旁的 `deployment/`。机械臂由 `chess_robot_arm.service` 管理，面板和夹爪由 `chess_robot_console.service` 管理，原 `chess_robot_manual_panel.service` 已停止。这不是当前版本选择指令；实际前缀以service和进程为准。下方原夹爪版本段仅保留历史来源。
-
 ## 网页入口
 
-- [夹爪手动控制](http://192.168.30.26:8089)：当前页头“图像预览”跳转到8088。
-- [相机预览](http://192.168.30.26:8088)：页头“夹爪控制”返回8089，均在当前标签页跳转。
+- [机器人控制台](http://192.168.30.26:8089)：当前页头“图像预览”跳转到8088。
+- [相机预览](http://192.168.30.26:8088)：页头“机器人控制台”返回8089，均在当前标签页跳转。
 - 页面跳转只切换网页，不会发送夹爪命令；离开控制页会结束连续点动的追加，最后已发出的步进仍可能走完。
 - 当前链接面向此AGX的局域网地址；仅有8089的SSH转发不会同时转发8088，需要分别配置或直接使用局域网地址。
-- 现场入口与维护见[双网页操作说明](../../docs/operations/web-panels.md)，原夹爪面板验收见[10月31日冻结记录](../../runs/records/validation/manual-panel-20261031.md)，六关节部署见[网页操作第6节](../../docs/operations/web-panels.md#6-六关节控制台部署验收2026-10-31)。
+- 现场入口与维护见[双网页操作说明](../../docs/operations/web-panels.md)，原夹爪面板验收见[10月31日冻结记录](../../runs/records/validation/manual-panel-20261031.md)。
 
 ## 操作
 
@@ -87,32 +85,16 @@ ros2 launch chess_robot_panel panel.launch.py config:=/absolute/path/panel.site.
 - `GET /api/state`：反馈和年龄、允许操作、配置、最近请求及结果。
 - `POST /api/gripper/initialize`：JSON `{request_id, server_id}`。
 - `POST /api/gripper/move`：JSON `{request_id, server_id, position_raw, force_percent}`。
+- HTTP `Host` 仅允许绑定地址、`127.0.0.1`、`localhost` 或 `[::1]`，非 80 端口须带配置端口。控制 POST 另查同源。
 - POST 须有 `Content-Type: application/json` 和 `X-Panel-Request: 2`；旧版1返回403，要求刷新界面，以免旧按钮继续直接全开/全闭。
 - server_id 取自本次进程的 GET；进程重启后旧页面的写请求被拒绝。
-- 202 仅表示请求登记，结果由 Action 回调更新；不把 HTTP 成功当成执行成功。
+- 202 仅表示请求登记。状态刷新读到该请求 ID 后，面板显示 Action 的进度或结果详情。
 - 同一时刻一个请求，无队列、无自动重试。进程内保存最多4096个请求ID，满后清空旧记录并继续接单。网页每次操作使用新 UUID。
 - 相同ID相同参数不再发送，不同参数拒绝。页面刷新/重连不发送命令。
 - 后端检查新鲜反馈（包含消息接收后的经过时间）、初始化、命令启用、忙闲及 Action 可用性。
+- 消息时间采用同一 AGX 的 ROS 时钟，DDS 传输延迟计入反馈年龄。机械臂 `ArmState` 时间戳须为正且不得在未来。夹爪时间戳非正或超前超过 0.25 s 时，面板拒绝将该反馈用于控制。
 - 发出后超时/通信异常或未收结果进入结果未知状态，等待迟到结果或持续 2 s 的设备新鲜空闲反馈恢复接单。客户端超时本身不能证明物理停止。
 - 不访问 RS485 或机械臂控制器端口；仅复用两个驱动的 ROS Action。
 
 HTTP 使用 Boost.Beast，单独 I/O 线程与 ROS executor；输入体限制8KiB、连接有读写超时。
-所有资源本地安装，无 CDN。前端以独立卡片组织，未来用明确类型的后端模块添加功能。
-第一版不提供任意 topic/Action 发布器。
-
-## 2026-10-31 原夹爪版本现场部署历史
-
-代码位于夹爪工作区 `src/chess_robot_panel`，已在 AGX 编译到 `install/dev`。
-现场配置在 `runs/manual_panel_20261031/`，手动服务为
-`chess_robot_manual_panel.service`（临时 user service，未设置开机自启）。
-局域网地址 `http://192.168.30.26:8089`；Windows 本机已建立
-`127.0.0.1:8089 -> 192.168.30.26:8089` 的 SSH 转发。
-部署初期曾观察到未初始化、开度1000；随后用户完成初始化及手动开合，不应将该初始快照当成当前运行状态。
-以页面实时反馈为准。初始化期间位置超范围误锁定已修复；正常状态的范围检查与不自动重发仍保留。
-Gemini 3.8 Flash提供布局初稿，已完成桌面/手机适配及点动交互回归；夹持效果仍由使用者目视判断。
-
-旧 `chess_robot_manual_panel.service` 和 `install/dev` 组合启动命令已经由机器人控制台入口替代，
-不再列为可复制的当前启动步骤。原始部署配置和脚本保留在上述历史目录；当前操作见[网页说明](../../docs/operations/web-panels.md)。
-
-该组合启动入口会启动一个夹爪驱动；已有夹爪驱动时只用 `panel.launch.py`。
-消息时间采用同一AGX的ROS时钟，DDS传输延迟计入反馈年龄。机械臂source时间戳不得在未来；夹爪消息保留原零时间戳/未来超过0.25秒拒绝规则。HTTP Host仅允许绑定地址及本机地址，POST另查同源。
+所有资源本地安装，无 CDN。

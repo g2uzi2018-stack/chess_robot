@@ -107,14 +107,10 @@ explicit `stop_confirmation_failure`, independently of the cancel response.
 Build without scanning ignored Python environments under `runs/`:
 
 ```bash
-# Run from the root of your workspace. Existing dependencies must be built/sourced.
-source /opt/ros/humble/setup.bash
-source install/dev/local_setup.bash
-source install/dev/setup.bash
-colcon --log-base build/colcon_logs build --base-paths src/chess_robot_handeye \
-  --build-base build/ros --install-base install/dev \
-  --cmake-args -DCMAKE_BUILD_TYPE=RelWithDebInfo
-source install/dev/setup.bash
+# Run from the workspace root with OpenCV 4.5.x including aruco.
+bash tools/build.sh --packages-up-to chess_robot_handeye chess_robot_description \
+  --cmake-args -DCMAKE_BUILD_TYPE=RelWithDebInfo -DBUILD_TESTING=ON
+source tools/env.sh
 ros2 launch chess_robot_handeye handeye.launch.py config_file:=/absolute/reviewed.yaml
 ```
 

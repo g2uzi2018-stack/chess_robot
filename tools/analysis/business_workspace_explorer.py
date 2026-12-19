@@ -38,7 +38,8 @@ def main():
         path=path.resolve();report['history'].append({'path':str(path),'sha256':hashlib.sha256(path.read_bytes()).hexdigest()})
     home_sha=hashlib.sha256((root/'config/arm/home.yaml').read_bytes()).hexdigest();report['home_sha256']=home_sha
     report['source_sha256']={str(path.relative_to(root)):hashlib.sha256(path.read_bytes()).hexdigest() for path in [root/'src/chess_robot_arm/src/core.cpp',root/'src/chess_robot_arm/src/driver.cpp',config/'exploration.yaml']}
-    report['node_binary_sha256']=hashlib.sha256((root/'install/chess_robot_arm/lib/chess_robot_arm/arm_node').read_bytes()).hexdigest()
+    arm_node=root/'install/dev/chess_robot_arm/lib/chess_robot_arm/arm_node'
+    report['node_binary_sha256']=hashlib.sha256(arm_node.read_bytes()).hexdigest()
     completed={}
     if args.skip_recovery_home:assert args.completed_plan,'continuation needs previous measured Home provenance'
     if args.completed_plan:
@@ -64,7 +65,7 @@ def main():
     node.create_subscription(ArmState,'/arm/state',receive_state,100)
     node.create_subscription(JointState,'/arm/joint_states',receive_joint,100)
     client=ActionClient(node,MoveArm,'/arm/move');restore=node.create_client(RestoreReference,'/arm/restore_reference')
-    command=[str(root/'install/chess_robot_arm/lib/chess_robot_arm/arm_node'),'--ros-args']
+    command=[str(arm_node),'--ros-args']
     for file in ['arm.yaml','exploration.yaml']:command+=['--params-file',str(config/file)]
     command+=['--params-file',str(root/'config/arm/home.yaml'),'--params-file',str(root/'config/arm/twist_reference.yaml')]
     command+=['-p','controller.ip:='+args.controller_ip,'-p','urdf_file:='+str(root/'src/chess_robot_description/urdf/nova5_with_ag95.urdf'),'-p','safety.model_file:='+str(config/'nova5_ag95_geometry.yaml'),'-p','audit.directory:='+str(out/'audit')]

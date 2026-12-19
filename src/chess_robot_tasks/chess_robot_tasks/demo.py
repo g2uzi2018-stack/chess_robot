@@ -608,7 +608,7 @@ class Demo:
             else:
                 self.prepare_startup(io)
             self.phase('PRECHECK')
-            io.precheck(self.c)
+            io.precheck()
             candidates = self.scan_workspace(io)
             self.stack_pieces(io, candidates)
             self.return_home(io)
@@ -974,7 +974,7 @@ class RowDemo(Demo):
             else:
                 self.prepare_startup(io)
                 self.phase('PRECHECK')
-                io.precheck(self.c)
+                io.precheck()
             candidates=self.scan_workspace(io)
             self.search_candidates=candidates
             conflicts=row_destination_conflicts(self.c,candidates,self.slot_index)
@@ -1054,7 +1054,7 @@ class RowDemo(Demo):
 
 
 def audit(config, scan):
-    validate_config(config)
+    blockers = execution_blockers(config)
     required=('open_raw','close_raw','piece_radius_m') if config.get('calibration_mode')=='supervised_flat_table' else config['measured'].keys()
     missing = [key for key in required if config['measured'][key] is None]
     selected = None
@@ -1070,8 +1070,8 @@ def audit(config, scan):
                 row_slots_m=config.get('row_slots_m'),stack_xy_m=config['stack_xy_m'],
                 theoretical_stack_top_z_m=[top_z(config, n) for n in range(1, 9)],
                 missing_measurements=missing, physical_io_implemented=True,
-                execution_configuration_complete=not execution_blockers(config),
-                blockers=execution_blockers(config),
+                execution_configuration_complete=not blockers,
+                blockers=blockers,
                 historical_coordinates_authorize_descent=False)
 
 
@@ -1091,7 +1091,7 @@ def rehearse(config, scan):
         def open_startup(self):
             events.append(dict(kind='synthetic_startup_open'))
 
-        def precheck(self, _):
+        def precheck(self):
             pass
 
         def scan(self):
@@ -1154,7 +1154,7 @@ def rehearse(config, scan):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', default=str(Path('config/pick/demo.current.json')))
-    parser.add_argument('--scan-result', help='history for offline audit only; execute always rescans')
+    parser.add_argument('--scan-result', help='search hints for audit, rehearsal, planning or observation; incompatible with --execute')
     parser.add_argument('--output', required=True)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--plan-current', action='store_true', help='real arm plan_only, from current feedback only')
@@ -1175,7 +1175,7 @@ def main():
     if not args.scan_result and not (args.execute or args.preflight or args.observe_centers):
         parser.error('--scan-result is required for offline audit/rehearsal/current-start probes')
     if args.execute and args.scan_result:
-        parser.error('--execute requires a fresh scan, omit --scan-result')
+        parser.error('--execute does not accept --scan-result')
     scan = json.loads(Path(args.scan_result).read_text()) if args.scan_result else None
     report = audit(config, scan)
     out = Path(args.output)
@@ -1201,7 +1201,8 @@ def main():
         return
     if args.preflight:
         from chess_robot_tasks.ros_io import preflight
-        preflight(config,out)
+        print(json.dumps(preflight(config,out), ensure_ascii=False, indent=2))
+        return
     if args.observe_centers:
         from chess_robot_tasks.ros_io import observe_centers
         result=observe_centers(config,scan,out,args.center_limit)

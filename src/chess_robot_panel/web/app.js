@@ -225,7 +225,7 @@
       const res=await fetch('/api/arm/joint',{method:'POST',headers:{'Content-Type':'application/json','X-Panel-Request':'2'},body:JSON.stringify(body),signal:abort.signal});
       const data=await res.json();
       armTransportNote=res.ok?'请求已登记，等待机械臂实测到位。':data.error || '关节请求被拒绝。';
-      if(res.ok) {$(`joint-target-${index}`).value=String(target);armObserved=body.request_id;}
+      if(res.ok) {$(`joint-target-${index}`).value=String(target);}
     } catch(_) {armTransportNote='请求结果未知，请检查设备及最近指令；不会自动重发。';}
     finally {clearTimeout(timer);posting=false;generation++;$('arm-result').textContent=armTransportNote;updateControls();}
   }

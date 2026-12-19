@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Explicit, feedback-confirmed AG95 aperture sweep, 1000 -> 0 at 20% force.
 
-Default is mock. --execute uses the verified Nova5 tool RTU port and checks the
-currently running arm's full-aperture envelope; never sends arm commands.
+Default is mock. --execute uses the Nova5 tool RTU port and compares two local
+envelope files. It cannot verify the running arm's model and sends no arm commands.
 """
 import argparse
 import hashlib
@@ -70,7 +70,7 @@ def receive_arm(message):
 node.create_subscription(GripperState, '/gripper/state', receive_gripper, 20)
 node.create_subscription(ArmState, '/arm/state', receive_arm, 20)
 client = ActionClient(node, MoveGripper, '/gripper/command')
-command = [str(root/'install/chess_robot_gripper/lib/chess_robot_gripper/gripper_node'), '--ros-args',
+command = [str(root/'install/dev/chess_robot_gripper/lib/chess_robot_gripper/gripper_node'), '--ros-args',
            '-p','backend:='+('tcp_rtu' if args.execute else 'mock'),
            '-p','enable_commands:=true','-p','max_force_percent:=20']
 if args.execute:

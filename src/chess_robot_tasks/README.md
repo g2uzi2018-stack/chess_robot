@@ -5,7 +5,7 @@
 
 从项目根目录构建：`bash tools/build.sh --packages-up-to chess_robot_tasks`，然后 `source tools/env.sh`。
 纯规划扫描：`ros2 run chess_robot_tasks scan_controller --config config/scan/scan.current.json --output runs/<新批次>`。
-抓放入口：`bash src/chess_robot_tasks/scripts/run_once.sh --help`；实体抓放使用 `--execute`。
+抓放参数见 `bash src/chess_robot_tasks/scripts/run_once.sh --help`。使用 `--output` 指定新目录。`--preflight` 只读检查，终端和 `preflight.json` 同时给出反馈与配置问题。`--execute` 在首次动作或续作前检查执行配置。`--observe-alignment` 和 `--observe-centers` 也会移动机械臂。
 现场演示入口：`bash src/chess_robot_tasks/scripts/run_speed_demo.sh`，无参数只打印用法。
 
 开发版整套实机入口为 `bash src/chess_robot_tasks/scripts/run_dev_site.sh check|start|row|shutdown`，预览、渲染、面板为可选服务，各子命令及现场确认方法见[演示与恢复](../../docs/operations/demo-speed.md)。

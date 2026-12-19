@@ -8,18 +8,11 @@
 节点对每个 IK 候选用同一个复制的扭转历史检查去程和预计目标→正式 Home 返程；只有两段通过
 才允许去程。真实返程仍是独立 HOME action，按最新反馈重新检查、执行和确认。
 
-本工具起源于日常Home与历史基准共用参数的旧版本。当前两者已经分开；复用前必须明确目标、历史参考与安装前缀，不能把到达新日常Home当作初始化历史的条件，也不能用旧计划/账本直接重放新版本。
+## 1 当前复用边界
 
-## 1 历史范围与当前复用边界
-
-1. **已完成的原批次**
-   - 2026-10-26在明确200ms上下文完成38目标账本：14历史往返成功＋9新增成功＋15规划拒绝，12个方向加密槽均使用。
-   - 此前146.428485ms空窗失败仍保留在[100ms报告](../../runs/records/validation/home-roundtrip-20261026/REPORT.md)，成功续测见[200ms报告](../../runs/records/validation/home-roundtrip-200ms-20261026/REPORT.md)。
-2. **当前不是启动入口**
-   - 当前安装1.0s反馈、停稳存档；[日常操作](arm-quickstart.md)。旧100/200ms资格不升级为1秒资格。
-   - 本工具默认0.1s，历史脚本可能0.2s；未来复用应读取当前节点参数并检查工具验证范围，不修改原记录冒充新验收。
-   - 本工具会按选项启动自己的业务节点；不要与当前节点并行争用控制器。新epoch需重新做绑定该版本的实测资格。
-   - 用户规划cap高1/低0.3rad/s及rad/s²不是控制器硬件限值认证。
+- 日常启动和停稳存档见[日常操作](arm-quickstart.md)。日常 Home 与历史基准分别管理，到达新 Home 不会初始化历史。
+- 工具会单独启动 `install/dev/chess_robot_arm/lib/chess_robot_arm/arm_node`，不可与现有节点争用控制器。新 epoch 需重新做绑定当前版本的实测资格。
+- 工具默认反馈窗口 0.1 s。旧批次的 100 ms 或 200 ms 资格不覆盖现场 1 s 配置。用户指定的规划速度、加速度上限也不代表硬件限值。
 
 ## 2 有限清单和时间
 
@@ -40,14 +33,15 @@ SDK 规划和 dwell，不把该粗估当作保证时限。故障立即结束，�
 
 ## 3 离线生成清单与回环
 
+从项目根目录执行，使用具备 NumPy、SciPy、PyYAML 的 Python 环境。`source tools/env.sh` 加载开发安装中的模型包，回环另需 rclpy 和已构建的机械臂节点。
+
 ```bash
-cd /home/kuang/workspace/chess_robot
-runs/urdf_tools_env/bin/python tools/testing/arm_roundtrip.py \
-  --make-manifest runs/home_roundtrip_20261025/manifest.json
+source tools/env.sh
+mkdir runs/new_roundtrip_plan
+python3 tools/testing/arm_roundtrip.py \
+  --make-manifest runs/new_roundtrip_plan/manifest.json
 python3 tools/testing/arm_roundtrip_test.py
-source /opt/ros/humble/setup.bash
-source install/dev/local_setup.bash
-ROS_DOMAIN_ID=98 ROS_LOCALHOST_ONLY=1 runs/urdf_tools_env/bin/python \
+ROS_DOMAIN_ID=98 ROS_LOCALHOST_ONLY=1 python3 \
   tools/testing/arm_roundtrip_integration.py --out runs/new_roundtrip_loopback
 ```
 
@@ -84,16 +78,16 @@ PTP 的几何路径一致；它仍是离散包络余量，并非连续碰撞证�
 恢复既有参考，不调用自动初始化/清零。
 
 ```bash
-ROS_DOMAIN_ID=98 ROS_LOCALHOST_ONLY=1 runs/urdf_tools_env/bin/python \
+ROS_DOMAIN_ID=98 ROS_LOCALHOST_ONLY=1 python3 \
   tools/testing/arm_roundtrip.py \
-  --manifest runs/home_roundtrip_20261025/manifest.json \
+  --manifest runs/new_roundtrip_plan/manifest.json \
   --controller-ip 192.168.30.234 \
   --out runs/new_finite_roundtrip \
   --execute --recover-home \
   --controller-limits /path/to/actual-controller-limits.json \
   --history-attestation /path/to/actual-user-attestation.json \
   --history-audit /path/to/ordered-prior-audit/feedback.bin \
-  --margin-evaluator runs/workspace_final_20261024/workspace_eval
+  --margin-evaluator build/analysis/workspace_eval
 ```
 
 没有当前来源限值或明确 `--command-policy` 时，execute 在连接控制器/启动节点前 PRECONDITION_BLOCKED。
@@ -143,25 +137,10 @@ fresh mode5原 .002 rad/s/.4s静止dwell，存 `enabled_stationary_ready`，该�
 每点preflight立即持久化；发送前等待反馈失败与真正发出后失败分开归档，任何执行故障停止整批。
 
 
-## 7 2026-10-26 explicit 200 ms continuation and diagnostic evidence
+## 7 反馈窗口与诊断
 
-The finite Home/TCP/Home list is complete: 38 targets = 14 historical measured successes,
-9 newly measured round trips and 15 planning refusals; all 12 directional refinement slots were used.
-New-context low/high qualification passed and the robot finished at formal Home with its original winding history.
-See [200ms report](../../runs/records/validation/home-roundtrip-200ms-20261026/REPORT.md) and
-[gap diagnostic](../../runs/records/validation/feedback-gap-20261026/REPORT.md); earlier blocked reports remain historical evidence.
+`--feedback-freshness-s .2 --feedback-window-evidence FILE --feedback-trace` 用于有明确依据的 200 ms 上下文。证据文件需绑定原始说明、窗口与故障记录。`--power-cycle-join-audit FILE` 按 SHA 关联原始断电边界，不改原始记录或参考。后续区间需要相应的历史说明。
 
-The test tool keeps its 0.1 s default. The operator's explicit 0.2 s run uses
-`--feedback-freshness-s .2 --feedback-window-evidence FILE --feedback-trace`.
-Evidence binds the actual statement, old/new window and unchanged original fault result hashes.
-Only that safety change is authorized; other invariants and all stop/arrival/winding guards remain.
-An explicitly SHA-bound `--power-cycle-join-audit FILE` replays the known original power boundary inside
-the full raw history; it does not alter any recorded bytes/stamps or zero the reference.
-Keep a separate latest interval attestation rather than reusing the old power statement for new gaps.
+`diagnostics.feedback_trace` 默认关闭。启用时预分配 262144 条计时记录，反馈线程退出后在可用审计目录写入 `feedback_timing.csv` 与 `feedback_timing_meta.txt`，记录丢弃数。离线分析使用 `tools/analysis/feedback_gap_diagnostic.py` 和同一连接的采集资料。
 
-`diagnostics.feedback_trace` defaults false. When enabled, 262144 timing rows are preallocated and
-flushed after the feedback thread joins into audit/feedback_timing.csv and feedback_timing_meta.txt when the audit directory is available;
-this is diagnostic only, with explicit drop counts and no per-frame console printing.
-Use `tools/analysis/feedback_gap_diagnostic.py` offline with the same-connection capture for layered analysis.
-This run had no gaps above 100 or 200 ms; the old 146 ms root cause remains undetermined.
-Observed audit-stage wall delays are documented without claiming disk IO or vendor SDK failure.
+历史资料见 [100 ms 报告](../../runs/records/validation/home-roundtrip-20261026/REPORT.md)、[200 ms 报告](../../runs/records/validation/home-roundtrip-200ms-20261026/REPORT.md)和[间隔诊断](../../runs/records/validation/feedback-gap-20261026/REPORT.md)。

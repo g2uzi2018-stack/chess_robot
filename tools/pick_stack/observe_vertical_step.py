@@ -23,7 +23,7 @@ def main():
     config=json.loads(Path('config/pick/demo.current.json').read_text())
     rclpy.init();io=PlanInspector(config,out);io.execute=True
     io.report.update(schema='vertical_observation_step/v1',execute=True,authorization=a.authorization,
-                     hands_and_ruler_clear=True,gripper_commands_sent=0,nominal_target_tcp_m=target,
+                     hands_and_ruler_clear=a.hands_clear,gripper_commands_sent=0,nominal_target_tcp_m=target,
                      purpose='observation_only_not_pickpoint',actual_finger_clearance_m=None)
     try:
         io.stopped();io.check_parameters();s,j=io.pair()
@@ -46,7 +46,7 @@ def main():
             raise RuntimeError('start changed during replanning')
         goal=MoveArm.Goal();goal.operation=goal.DESCEND;goal.profile=io.c['profile'];goal.plan_only=False
         goal.target.header.frame_id='base_link';goal.target.header.stamp=io.n.get_clock().now().to_msg()
-        goal.target.pose.position.x,goal.target.pose.position.y,goal.target.pose.position.z=target
+        goal.target.pose.position.x,goal.target.pose.position.y,goal.target.pose.position.z=io.target_position('DESCEND',target)
         q=config['orientation_xyzw']
         goal.target.pose.orientation.x,goal.target.pose.orientation.y,goal.target.pose.orientation.z,goal.target.pose.orientation.w=q
         io.pending=io.client.send_goal_async(goal);io.goal=io.wait(io.pending,8);io.pending=None

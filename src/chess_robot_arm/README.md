@@ -75,7 +75,7 @@ ros2 run chess_robot_arm arm_node --ros-args \
 ```
 
 这两份模板默认 hardware.enable=false；执行需要 hardware.enable=true、执行后端和已加载的几何模型。
-现场恢复脚本 `tools/arm/run_with_checkpoint.sh` 按 `.runtime/arm.yaml` → 根 Home → 根历史参考加载；开发 launch 直接加载安装后的配置。
+现场恢复脚本 `tools/arm/run_with_checkpoint.sh` 优先从 `.runtime/arm-install-prefix` 读取安装前缀，文件不存在时使用本工作区 `install/dev`。脚本按 `.runtime/arm.yaml` → 根 Home → 根历史参考加载；开发 launch 直接加载安装后的配置。
 
 日常 Home 是返回目标，历史参考是线缆扭转计算的基准，两者不能互相替代。
 根 Home 和历史参考直接安装到包配置目录，字段说明与修改入口见 [config/README.txt](config/README.txt)。

@@ -8,6 +8,9 @@ build/ros
 选择部分包：bash tools/build.sh --packages-up-to <包名>。
 产物：C++ 程序/库、消息类型和 Python 模块；由 install/dev 的开发启动入口使用。
 包名子目录由 colcon 管理，不代表各业务模块单独维护一套构建。
+已启用 BUILD_TESTING 的包在 source tools/env.sh 后使用相同的构建和安装目录：
+colcon --log-base build/colcon_logs test --build-base build/ros --install-base install/dev --base-paths src --packages-select <包名>
+colcon test-result --test-result-base build/ros/<包名>/test_results --verbose
 
 build/arm_tools
 范围：独立机械臂维护工具；源码 tools/arm。
@@ -29,5 +32,5 @@ install/dev 是本工程的开发输出位置，不是 ROS 的强制目录规范
 build/history_vision/<批次>（仅运行既有隔离回归时创建）
 源码：tools/testing/run_history_vision_regression.sh 复制的当前指定包。
 独立原因：Release、localhost 夹具及指定历史基线，不覆盖默认开发构建。
-入口：上述脚本 BEFORE_SOURCE_TGZ [runs/输出批次]；产物供该脚本自身使用。
+入口：上述脚本 BEFORE_SOURCE_TGZ [runs/输出批次]。相对路径以调用脚本时的目录为准，输出批次须尚不存在。
 构建/安装/colcon诊断留在构建区，采样和结果写入 runs 输出批次。

@@ -7,9 +7,14 @@
 
 ```bash
 cd /home/kuang/workspace/chess_robot
-cat .runtime/arm-install-prefix
+prefix="$PWD/install/dev"
+if [ -f .runtime/arm-install-prefix ]; then
+  IFS= read -r prefix < .runtime/arm-install-prefix
+fi
+printf '%s\n' "$prefix"
 systemctl --user show chess_robot_arm.service --property=ActiveState,SubState,MainPID,ExecStart
 source /opt/ros/humble/setup.bash
+source "$prefix/setup.bash"
 export ROS_DOMAIN_ID=90 ROS_LOCALHOST_ONLY=1
 ros2 param get /chess_robot_arm feedback.freshness_s
 ros2 param get /chess_robot_arm feedback.publish_hz
@@ -63,7 +68,7 @@ bash tools/arm/build.sh
 原位恢复还要求操作者真实确认断电期间没有移动、存档相位与当前模型及历史基准一致，且新鲜连续停稳端点匹配。
 端点默认容差 0.005 rad，用于恢复和空闲位移检测；单帧速度尖峰只影响停稳计时，mode 7 或超出存档端点容差才标记观测到运动。标记写失败报告诊断，并保留实测历史。
 
-确认没有其他控制所有者，且当前启动策略符合本次维护目的后，才启动一个实例。直接参数加载方法见[机械臂包](../../src/chess_robot_arm/README.md)，现场覆盖可选择 .runtime/arm.yaml、根 Home 和根历史基准。使用 `bash tools/arm/run_with_checkpoint.sh` 加载现场配置、根 Home 和历史基准。
+确认没有其他控制所有者，且当前启动策略符合本次维护目的后，才启动一个实例。直接参数加载方法见[机械臂包](../../src/chess_robot_arm/README.md)，现场覆盖可选择 .runtime/arm.yaml、根 Home 和根历史基准。`bash tools/arm/run_with_checkpoint.sh` 按第 1 节选择安装前缀并加载现场配置、根 Home 和历史基准。现场服务若另选前缀，查看话题时改为加载实际服务对应的安装。
 
 `checkpoint.enable_after_restore=false`为纯历史恢复，不发GetErrorID/EnableRobot；mode4可保存/恢复历史，不要求先使能。
 若显式配置为true，启动可能检查报警并发送使能，因此不能当作只读探针。使能失败单独报告；仅新的连续可信停稳端点确认可保留历史，gap、跳变或不可信确认仍失效，不自动反复重试。

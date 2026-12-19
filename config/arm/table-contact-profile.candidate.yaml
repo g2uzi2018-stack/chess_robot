@@ -1,4 +1,4 @@
-# Not loaded. Candidate for the separately built table-contact controller.
+# 开发版 run_dev_site.sh 启动机械臂时加载，后续 guard2.override.yaml 和 demo-speed.yaml 可覆盖同名参数。
 chess_robot_arm:
   ros__parameters:
     workspace:

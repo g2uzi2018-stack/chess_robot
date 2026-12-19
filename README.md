@@ -6,7 +6,7 @@ Nova5 机械臂、AG95 夹爪和 D405 相机组成的 ROS 2 Humble 工程，提�
 
 开发基线位于 Jetson AGX Orin：`/home/kuang/workspace/chess_robot`，Ubuntu 22.04 / aarch64。
 需要 ROS 2 Humble、C++17、CMake、colcon，以及各包 package.xml/CMakeLists.txt 声明的依赖。
-相机使用本机 librealsense 2.58.1；OpenCV、Eigen、yaml-cpp、FCL、Boost 和 GStreamer 由本机开发环境提供。
+相机使用本机 librealsense 2.58.1。完整构建需要 OpenCV（手眼包要求带 aruco 的 4.5.x）、Eigen、yaml-cpp、FCL 和 Boost。预览节点按本机是否提供 gstreamer-app-1.0 选择是否编译 GStreamer 支持。
 Python 感知另外需要 PyTorch、Ultralytics、TensorRT 环境和配置的推理模型文件；不随本仓库分发。
 
 从项目根目录执行：
@@ -17,7 +17,7 @@ bash tools/build.sh --cmake-args -DCMAKE_BUILD_TYPE=RelWithDebInfo   -Drealsense
 source tools/env.sh
 ```
 
-默认构建在 `build/ros`，安装在 `install/dev`。独立维护工具使用 `bash tools/arm/build.sh`。
+默认构建在 `build/ros`，安装在 `install/dev`。`tools/env.sh` 依次加载 Humble 和开发安装，任一步失败就返回非零。它默认设置 ROS domain 90 和本机通信，保留调用方已有设置。开发版整套启动脚本 `run_dev_site.sh` 独立使用 domain 92。独立维护工具使用 `bash tools/arm/build.sh`。
 完整目录说明在 [docs/build-layout.txt](docs/build-layout.txt)，构建时恢复 `build/README.txt`。
 只改一部分时使用 `bash tools/build.sh --packages-up-to <包名>`，配置选项同上按需传入。
 

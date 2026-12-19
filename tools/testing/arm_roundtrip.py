@@ -19,6 +19,9 @@ import subprocess
 import time
 
 
+ARM_NODE = Path('install/dev/chess_robot_arm/lib/chess_robot_arm/arm_node')
+
+
 def sha(path):
     return hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest()
 
@@ -674,7 +677,7 @@ class RosSession:
         sources=list((root/'src/chess_robot_arm/src').glob('*.cpp'))+list((root/'src/chess_robot_arm/include/chess_robot_arm').glob('*.hpp'))
         sources.append(root/'tools/testing/arm_roundtrip.py')
         self.qualification_context={
-            'binary_sha256':sha(root/'install/chess_robot_arm/lib/chess_robot_arm/arm_node'),
+            'binary_sha256':sha(root/ARM_NODE),
             'source_sha256':{str(x.relative_to(root)):sha(x) for x in sorted(sources)},
             'home_sha256':data['home']['home_yaml_sha256'],
             'geometry_sha256':sha(root/'src/chess_robot_arm/config/nova5_ag95_geometry.yaml'),
@@ -737,7 +740,7 @@ class RosSession:
         self.node.create_subscription(JointState, prefix+'/joint_states', self.receive_joint, 100)
         self.client = ActionClient(self.node, MoveArm, prefix+'/move')
         self.restore = self.node.create_client(RestoreReference, prefix+'/restore_reference')
-        command = [str(root/'install/chess_robot_arm/lib/chess_robot_arm/arm_node'),'--ros-args',
+        command = [str(root/ARM_NODE),'--ros-args',
                    '--params-file',str(out/'parameters.yaml'),
                    '--params-file',str(root/'config/arm/home.yaml'),
                    '--params-file',str(root/'config/arm/twist_reference.yaml')]
@@ -1077,7 +1080,7 @@ class RosSession:
             'source_results':{'path':str(frozen),'sha256':sha(frozen)},
             'scope':'Two measured round trips at one checked manifest point; not a physical maximum-speed certification',
             'home_sha256':self.data['home']['home_yaml_sha256'],
-            'binary_sha256':sha(self.root/'install/chess_robot_arm/lib/chess_robot_arm/arm_node')}
+            'binary_sha256':sha(self.root/ARM_NODE)}
 
     def confirm_stopped(self):
         if self.shutdown_requested:
@@ -1179,7 +1182,7 @@ def main():
         runner.report['history_audits'] = [{'path':str(p.resolve()),'sha256':sha(p)} for p in args.history_audit]
         runner.report['reference_restores'] = session.restore_count
         runner.report['parameters_sha256'] = sha(out/'parameters.yaml')
-        runner.report['binary_sha256'] = sha(root/'install/chess_robot_arm/lib/chess_robot_arm/arm_node')
+        runner.report['binary_sha256'] = sha(root/ARM_NODE)
         runner.report['qualification_context']=session.qualification_context
         runner.report['effective_speed_modes']=session.effective_speed_modes
         runner.report['simulation']=args.fixture

@@ -2,22 +2,14 @@
 
 ROS 2 Humble / C++17。`gripper_node` 只控制夹爪，不使能、停止或移动机械臂。
 
-本包原在同一Git仓库的 `feat/gripper-node-20261025` worktree开发；整合不新增第二个硬件所有者。当前使用的二进制与现场配置应从service和进程核对，不按历史工作区路径再启动一个驱动。
-
 ## 连接与验证边界
 
-现场 AG95 接在 Nova5 **末端 RS485**。2026-10-25 从 AGX 经
-`192.168.30.234:60000` 直接收发 Modbus **RTU 二进制帧**，已只读确认
-`0x0200=0`（未初始化）、`0x0201=1`（到位）、`0x0202=1000`（开度原始值）。
-上述寄存器值是10月25日的历史快照，不代表现在仍未初始化或保持该开度。
-这不是带 MBAP 头的 Modbus TCP。无需经过 Dashboard 的 `ModbusRTUCreate`。
-节点不自动更改 `SetTool485`、工具电源或工作模式，也不创建/释放其他程序的 Modbus 主站。
-默认从站为 1；串口格式取决于控制器已有配置，本次只读成功未重新配置它。
+现场 AG95 接在 Nova5 **末端 RS485**。AGX 经 `192.168.30.234:60000` 直接收发 Modbus **RTU 二进制帧**，默认从站为 1，不使用 Modbus TCP 的 MBAP 头。
+串口格式由控制器已有配置决定。节点不自动更改 `SetTool485`、工具电源或工作模式，也不创建或释放其他程序的 Modbus 主站。
+先从服务和进程核对现有驱动与配置，避免重复占用设备。
 
-已完成软件回归、真实只读反馈，以及20%力设定下1000→0、步长100的11点实机收窄验证。
-一次初始化请求后出现范围异常并中止；只读确认已初始化后，第二批未重发初始化、11点全部反馈到位。
 首版软件/只读验证见[节点首版报告](../../runs/records/validation/gripper-node-20261025/REPORT.md)，后续动作见[实机收窄报告](../../runs/records/validation/gripper-sweep-20261025/REPORT.md)。毫米开口、实际力和棋子夹持/掉落仍未验收。
-并行机械臂测试须核对实际使用的碰撞包络；本次已确认当前配置合并21种模型开度。
+并行机械臂测试须核对实际使用的碰撞包络。
 独立ROS节点本身不构成机械安全隔离。
 
 ## 启动
@@ -25,9 +17,8 @@ ROS 2 Humble / C++17。`gripper_node` 只控制夹爪，不使能、停止或移
 在包含本包和新接口的工作区：
 
 ```bash
-source /opt/ros/humble/setup.bash
-colcon --log-base build/colcon_logs build --build-base build/ros --install-base install/dev --base-paths src --packages-up-to chess_robot_gripper
-source install/dev/local_setup.bash
+bash tools/build.sh --packages-up-to chess_robot_gripper --cmake-args -DBUILD_TESTING=ON
+source tools/env.sh
 # 默认 launch 使用 hardware.yaml，真实设备只读（enable_commands=false）。
 ros2 launch chess_robot_gripper gripper.launch.py
 # 显式模拟配置，只产生模拟反馈，允许模拟命令。
@@ -37,7 +28,7 @@ ros2 launch chess_robot_gripper gripper.launch.py \
 
 直接 `ros2 run chess_robot_gripper gripper_node` 默认 tcp_rtu 且禁止命令，须提供有效的设备 IPv4 地址。
 需实际控制时，复制 hardware.yaml 为现场配置、确认机械臂静止及夹爪空间，再显式设置
-`enable_commands: true`。所有参数均为启动参数，运行时修改会被拒绝。轮询周期和 I/O 超时（ms）、开度容差（原始单位）须为正数，反馈有效期（s）须为有限正数。
+`enable_commands: true`。所有参数均为启动参数，运行时修改会被拒绝。轮询周期和 TCP I/O 超时（ms）须为正数，开度容差（原始单位）可为零，反馈有效期（s）须为有限正数。
 
 ## 接口与单位
 
@@ -49,7 +40,7 @@ ros2 launch chess_robot_gripper gripper.launch.py \
 | `position_raw` | MOVE 的开度 0..1000；旧工程实测 0 闭合、1000 全开，当前安装映射还需复核 |
 | `force_percent` | MOVE 的力设定百分比，厂家范围 20..100，默认现场上限 30；不是牛顿或实测力 |
 | `require_contact` | true 必须收到新的“夹住物体”反馈；空夹到位返回失败 |
-| `timeout_sec` | 0.5..60 秒，必须显式填写，包含命令收发和后续等待 |
+| `timeout_sec` | 0.5..60 秒，必须显式填写，从发命令前开始，包含命令收发和后续等待，不含预读 |
 
 不提供未经标定的毫米开口、URDF 关节角、牛顿力值或 JointState。原装指垫的非线性
 运动关系、实际夹持位置和几何映射要另行标定。
@@ -108,8 +99,8 @@ ros2 action send_goal /gripper/command chess_robot_interface/action/MoveGripper 
   仅参考透传方式/开合约定，新节点从头实现校验和状态判断，不沿用任意回包即成功的行为。
 
 ```bash
-colcon test --packages-select chess_robot_gripper --event-handlers console_direct+
-colcon test-result --test-result-base build/chess_robot_gripper/test_results --verbose
+colcon --log-base build/colcon_logs test --build-base build/ros --install-base install/dev --base-paths src --packages-select chess_robot_gripper --event-handlers console_direct+
+colcon test-result --test-result-base build/ros/chess_robot_gripper/test_results --verbose
 # 独立ROS_DOMAIN_ID和localhost模式，所有网络故障测试只连127.0.0.1。
 ROS_DOMAIN_ID=87 ROS_LOCALHOST_ONLY=1 python3 tools/testing/gripper_ros_integration.py
 ```

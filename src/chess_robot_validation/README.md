@@ -14,9 +14,8 @@ New C++ code; vendor examples are never launched. No enable, motion, safety/conf
 ## 2 Build
 
 ```bash
-source /opt/ros/humble/setup.bash
-colcon --log-base build/colcon_logs build --build-base build/ros --install-base install/dev --base-paths src --packages-select chess_robot_description chess_robot_validation --cmake-args -DBUILD_TESTING=ON
-source install/dev/local_setup.bash
+bash tools/build.sh --packages-select chess_robot_description chess_robot_validation --cmake-args -DBUILD_TESTING=ON
+source tools/env.sh
 ```
 
 ## 3 Evidence and offline checks
@@ -24,8 +23,8 @@ source install/dev/local_setup.bash
 Run the registered offline suite after building:
 
 ```bash
-colcon test --base-paths src --packages-select chess_robot_validation --event-handlers console_direct+
-colcon test-result --test-result-base build/chess_robot_validation --verbose
+colcon --log-base build/colcon_logs test --build-base build/ros --install-base install/dev --base-paths src --packages-select chess_robot_validation --event-handlers console_direct+
+colcon test-result --test-result-base build/ros/chess_robot_validation/test_results --verbose
 ```
 
 This runs the command allowlist/reply parser, feedback frame/sequence fixtures and loopback transport

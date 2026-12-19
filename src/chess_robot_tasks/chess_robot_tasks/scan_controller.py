@@ -160,6 +160,14 @@ class ScanLedger:
             self.targets.append(s)
         return dict(view_id=view['id'],independent_frames=len(frames),targets=summaries,unlocated_observations=unlocated,coverage_state='SEEN_UNRESOLVED' if unlocated or any(t['class_name']=='unknown' or t['position_state']!='stable_repeatability_only' for t in summaries) else 'OBSERVED_VALID_CANDIDATES_ONLY',all_physical_objects_confirmed=False)
 
+
+def view_frames(directory, view):
+    """原始文件保留整次采样，复核只读最后一次停稳窗口计入摘要的帧。"""
+    stem = view['view_id'] + ('-retry' + str(view['attempt']) if view.get('attempt') else '')
+    with (directory / (stem + '-scene.jsonl')).open() as stream:
+        return [json.loads(line) for line in deque(stream, maxlen=view['independent_frames'])]
+
+
 def ordered_scan_views(config):
     views = config['views']
     order = config.get('view_order')
@@ -349,6 +357,13 @@ class Controller:
             raise RuntimeError('approach_clearance_m unavailable')
         self.approach_clearance_m=values[0].double_value
 
+    def target_position(self, operation, tcp_m):
+        """按期望 TCP 终点反算 Action 目标。驱动只在预抓和撤离时加上竖直间隙。"""
+        target = list(tcp_m)
+        if operation in ('PREGRASP', 'RETREAT'):
+            target[2] -= self.approach_clearance_m
+        return target
+
     def action(self,view,plan):
         if not self.report['physical_stop_confirmed']:
             self.stopped()
@@ -358,7 +373,7 @@ class Controller:
         self.check_parameters()
         g=MoveArm.Goal();g.operation=g.HOME if view['id']=='home' else g.PREGRASP;g.profile=self.c['profile'];g.plan_only=plan;g.target.header.frame_id='base_link';g.target.header.stamp=self.n.get_clock().now().to_msg()
         if view['id']!='home':
-            p=list(view['tcp_position_m']);p[2]-=self.approach_clearance_m
+            p=self.target_position('PREGRASP', view['tcp_position_m'])
             g.target.pose.position.x,g.target.pose.position.y,g.target.pose.position.z=p
             g.target.pose.orientation.x,g.target.pose.orientation.y,g.target.pose.orientation.z,g.target.pose.orientation.w=view['tcp_quaternion_xyzw']
         self.phase('PLAN' if plan else 'MOVE',view_id=view['id'])

@@ -18,7 +18,7 @@ sub = node.create_subscription(GripperState, '/gripper/state', states.append, 10
 Path('runs/gripper-readonly').mkdir(exist_ok=True)
 log = open('runs/gripper-readonly/node.log', 'w')
 process = subprocess.Popen([
-    'install/chess_robot_gripper/lib/chess_robot_gripper/gripper_node', '--ros-args',
+    'install/dev/chess_robot_gripper/lib/chess_robot_gripper/gripper_node', '--ros-args',
     '-p', 'backend:=tcp_rtu', '-p', 'host:=192.168.30.234', '-p', 'port:=60000',
     '-p', 'enable_commands:=false'], stdout=log, stderr=subprocess.STDOUT)
 try:

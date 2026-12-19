@@ -14,13 +14,11 @@ class Trial(PlanInspector):
     gripper_state=RealIO.gripper_state
     gripper_move=RealIO.gripper_move
     def __init__(self,cfg,out):
-        self.held=False;self.prechecked=False;self.latest_scene=None
+        self.held=False;self.prechecked=False
         super().__init__(cfg,out);self.execute=True
         self.grip_client=ActionClient(self.n,MoveGripper,'/gripper/command')
         self.grip_pending=self.grip_goal=self.grip_terminal=None
-        self.report.update(schema='single_pick_commissioning/v1',gripper_actions=[],stacking_enabled=False)
-    def receive_scene(self,msg):
-        super().receive_scene(msg);self.latest_scene=self.scene[-1]
+        self.report.update(schema='single_pick_commissioning/v1',execute=True,gripper_actions=[],stacking_enabled=False)
     def spin(self,check_abort=True):
         super().spin(check_abort)
         if check_abort and self.held:self.gripper_state(held=True)
@@ -51,7 +49,7 @@ class Trial(PlanInspector):
         if before_send is not None:before_send()
         g=MoveArm.Goal();g.operation=getattr(g,op);g.profile=profile;g.plan_only=False
         g.target.header.frame_id='base_link';g.target.header.stamp=self.n.get_clock().now().to_msg()
-        g.target.pose.position.x,g.target.pose.position.y,g.target.pose.position.z=target
+        g.target.pose.position.x,g.target.pose.position.y,g.target.pose.position.z=self.target_position(op,target)
         q=self.demo['orientation_xyzw'];g.target.pose.orientation.x,g.target.pose.orientation.y,g.target.pose.orientation.z,g.target.pose.orientation.w=q
         self.pending=self.client.send_goal_async(g);self.goal=self.wait(self.pending,8);self.pending=None
         if not self.goal.accepted:raise RuntimeError('arm goal rejected')
@@ -135,7 +133,14 @@ def main():
     except BaseException as e:
         io.report.update(status='FAULT',error=str(e),held=io.held);io.cancel_owned();raise
     finally:
-        io.report.update(arm_latest=convert(io.pair()[0]),joint_latest=convert(io.pair()[1]),gripper_latest=convert(io.gripper) if io.gripper else None)
-        write(out/'trial-result.json',io.report);io.close();rclpy.shutdown()
+        # 首次停稳失败时可能没有配对反馈，保留原故障和空快照。
+        try:
+            tick=max(io.arm.keys() & io.joint.keys(),default=None)
+            io.report.update(arm_latest=convert(io.arm[tick]) if tick is not None else None,
+                             joint_latest=convert(io.joint[tick]) if tick is not None else None,
+                             gripper_latest=convert(io.gripper) if io.gripper else None)
+            write(out/'trial-result.json',io.report)
+        finally:
+            io.close();rclpy.shutdown()
 
 if __name__=='__main__':main()

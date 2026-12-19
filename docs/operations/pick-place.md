@@ -22,14 +22,18 @@ ros2 run chess_robot_tasks scan_controller --config config/scan/scan.current.jso
 执行扫描需要显式 `--execute`。正常完成回 Home 并确认停稳；故障或停止未确认时不自动发 Home。
 每点按配置等待新鲜 scene 数据，采用驱动停稳速度与持续时间，并保留 0.6 s 成像等待、1 mm 视角位置要求。速度或短时反馈异常清零等待和本次窗口，沿用原总截止时间。确认条件由 `scan_controller.py` 和所选 JSON 决定；对应规则在所选配置和源码中维护。
 
-抓放和排一行使用 `bash src/chess_robot_tasks/scripts/run_once.sh --config <配置> ...`。
-其中 `--execute` 发起实体抓放并使用新鲜扫描，历史扫描不能替代本轮测量。人工扶持、稳定性观察等阶段按请求标识回复 `decision=confirmed`。
+抓放入口为 `bash src/chess_robot_tasks/scripts/run_once.sh --config config/pick/demo.current.json --output runs/pick_NEW --preflight`。输出目录须尚不存在，上级目录须存在。排一行改用相应的 row 配置。
+
+- `--preflight` 只读检查当前反馈与参数。终端与 `preflight.json` 中的 `arm_ready` 和 `configuration_blockers` 分别表示机械臂检查结果与执行配置问题。`audit.json` 只记录离线审核。
+- 改用 `--execute` 发起实体抓放，不能同时传 `--scan-result`。执行入口在启动张爪、回 Home 或续作前检查原有条件。仅 `supervised_flat_table` 支持执行，缺少必需测量值等原因见 `audit.json` 的 `blockers`。修正所选配置后用新目录重新发起。演示脚本另有独立的设备准备阶段。
+- 常规执行重新扫描。续作可从 `remaining_search_targets` 或有效的 `completed_scan_file` 取得搜索提示，抓取前仍须重新测量。人工扶持和稳定性观察按请求标识回复 `decision=confirmed`。
+- `--observe-alignment` 需要 `--scan-result`，`--observe-centers` 可不提供。两者都会移动机械臂。
 日常演示、自动准备、正常停机及恢复命令见 [演示操作](demo-speed.md)。
 
 ## 2 数据与状态
 
 业务输出包括所选配置、动作事件、逐视点测量和结果，保存到指定 `runs/<批次>/`。
-扫描清单是搜索提示，不能代替抓取前的新鲜测量。任务从所选配置和当前驱动参数计算目标。
+每个视点的 `*-scene.jsonl` 保留整次采样。若停稳窗口重置，对准和未定位目标复核仅使用对应 `*-summary.json` 中 `independent_frames` 指定的最后一段帧。任务从所选配置和当前驱动参数计算目标。
 手眼采用值保存在 `data/handeye/`，排棋启动时读取标定文件。
 
 `run_speed_demo.sh` 仍调用现有现场机械臂服务及其运行配置；工作区源码和已运行节点分别管理。

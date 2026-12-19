@@ -61,7 +61,7 @@ def main():
     node.create_subscription(JointState,'/arm/joint_states',receive_joints,100)
     client=ActionClient(node,MoveArm,'/arm/move');initialize=node.create_client(InitializeReference,'/arm/initialize_reference')
     log=(out/'node.log').open('w')
-    cmd=[str(root/'install/chess_robot_arm/lib/chess_robot_arm/arm_node'),'--ros-args','--params-file',str(cfg/'arm.yaml')]
+    cmd=[str(root/'install/dev/chess_robot_arm/lib/chess_robot_arm/arm_node'),'--ros-args','--params-file',str(cfg/'arm.yaml')]
     cmd+=['--params-file',str(root/'config/arm/home.yaml'),'--params-file',str(root/'config/arm/twist_reference.yaml')]
     if args.checkpoint_file:
         cmd+=['-p','checkpoint.file:='+str(args.checkpoint_file.resolve()),'-p','checkpoint.auto_restore:=true','-p','checkpoint.no_unobserved_motion:=true','-p','checkpoint.enable_after_restore:=false']

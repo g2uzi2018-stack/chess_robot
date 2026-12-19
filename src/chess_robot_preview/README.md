@@ -7,8 +7,7 @@
 
 ```bash
 cd /home/kuang/workspace/chess_robot
-source /opt/ros/humble/setup.bash
-source install/dev/setup.bash
+source tools/env.sh
 
 # 相机已运行：仅启动预览节点
 ros2 launch chess_robot_preview preview.launch.py
@@ -18,13 +17,12 @@ ros2 launch chess_robot_preview camera_preview.launch.py
 ```
 
 本机局域网地址：[http://192.168.30.26:8088](http://192.168.30.26:8088)。监听地址默认只绑定 AGX 的这个 LAN 网卡。
-页头“夹爪控制”跳转到 [手动控制面板](http://192.168.30.26:8089)，控制面板可点击“图像预览”返回，均在当前标签页跳转。
+页头“机器人控制台”跳转到 [机器人控制台](http://192.168.30.26:8089)，控制面板可点击“图像预览”返回，均在当前标签页跳转。
 离开预览会释放查看需求；进入控制页不会自动初始化或移动夹爪。现场路径、启动和维护见[双网页操作说明](../../docs/operations/web-panels.md)。
 preview在进程启动时缓存网页文件；修改安装目录HTML/CSS后需重新启动预览进程才能生效。
 当前 `chess_robot_preview.service` 同时管理相机与预览，重启该服务会短暂重新连接相机。
 单独启动预览节点时，相机节点和预览节点须处于同一 ROS domain。
 
-本次已安装并启动用户服务 `chess_robot_preview.service`，包含相机与预览节点，使用 `ROS_DOMAIN_ID=90`、`ROS_LOCALHOST_ONLY=1`。未启用开机自启。
 服务运行期间不要再用上述命令重复启动相机。查看和管理本实例：
 
 ```bash
@@ -79,12 +77,9 @@ ros2 launch chess_robot_preview preview.launch.py preview_config:=/absolute/path
 ## 4 构建与接口
 
 ```bash
-source /opt/ros/humble/setup.bash
-colcon --log-base build/colcon_logs build \
-  --base-paths src/chess_robot_vision src/chess_robot_preview \
-  --build-base build/ros --install-base install/dev --executor sequential \
+bash tools/build.sh --packages-up-to chess_robot_preview \
   --cmake-args -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-    -DCMAKE_PREFIX_PATH=/home/kuang/.local/realsense-2.58.1
+  -Drealsense2_DIR=/home/kuang/.local/realsense-2.58.1/lib/cmake/realsense2
 ```
 
 - `GET /api/channels`：列表、是否存在发布者及接收/编码/响应字节统计，只取元数据不会开启图像。
@@ -109,11 +104,11 @@ ros2 launch chess_robot_preview preview.launch.py jpeg_backend:=nvjpeg
 
 `GET /api/channels` 的每路 `jpeg_backend` 字段报告最近一次实际使用的编码器。硬件编码适用于预览 JPEG，识别节点继续使用原始 RGB-D 话题。
 
-2026-11-06 现场选定版本通过现有服务启动。日常重新启动预览使用以下命令。
+现场服务重启会同时影响相机和预览。维护时使用以下命令。
 
 ```bash
 systemctl --user restart chess_robot_preview.service
 systemctl --user status chess_robot_preview.service --no-pager
 ```
 
-本次现场依赖与安装目录位于 `runs/vision_hardware_20261105_01/`。该目录包含运行脚本、工件摘要、对照结果与部署回退入口，属于现场运行所需文件。
+现场硬件编码依赖与安装目录位于 `runs/vision_hardware_20261105_01/`。该目录包含运行脚本、工件摘要、对照结果与部署回退入口，属于现场运行所需文件。

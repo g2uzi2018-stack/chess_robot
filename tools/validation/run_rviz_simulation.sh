@@ -3,8 +3,7 @@
 set -eo pipefail
 task_repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 cd "$task_repo"
-source /opt/ros/humble/setup.bash
-source install/setup.bash
+source tools/env.sh
 if test -z "${DISPLAY:-}"; then
   echo 'DISPLAY is missing. Run in an authorized desktop, or start a private authenticated virtual X display as documented.' >&2
   exit 2

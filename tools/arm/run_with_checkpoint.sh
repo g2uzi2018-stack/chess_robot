@@ -2,7 +2,7 @@
 # Reusable local installation entry point; never initializes zero winding.
 set -eo pipefail
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
-prefix="$root/install"
+prefix="$root/install/dev"
 if [ -f "$root/.runtime/arm-install-prefix" ]; then
   IFS= read -r prefix < "$root/.runtime/arm-install-prefix"
 fi

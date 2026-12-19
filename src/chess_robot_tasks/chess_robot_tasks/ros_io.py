@@ -1,4 +1,4 @@
-"""ROS Action adapter for the finite demo; hardware is used only by --execute."""
+"""扫描、抓放、设备准备和对准观察共用的 ROS 接口。"""
 import json
 import math
 import signal
@@ -18,7 +18,7 @@ from chess_robot_interface.action import MoveArm, MoveGripper
 from chess_robot_interface.msg import GripperState
 from rosidl_runtime_py.convert import message_to_ordereddict as convert
 
-from chess_robot_tasks.scan_controller import Controller, StationaryTimeout, write, stamp, position
+from chess_robot_tasks.scan_controller import Controller, StationaryTimeout, write, stamp, position, view_frames
 
 
 class DirectRowPathRejected(RuntimeError):
@@ -196,8 +196,7 @@ class PlanInspector(Controller):
         g.target.header.frame_id = 'base_link'
         g.target.header.stamp = self.n.get_clock().now().to_msg()
         if operation != 'HOME':
-            p = list(xyz)
-            p[2] -= self.approach_clearance_m
+            p = self.target_position(operation, xyz)
             g.target.pose.position.x, g.target.pose.position.y, g.target.pose.position.z = p
             q = self.demo['orientation_xyzw']
             g.target.pose.orientation.x, g.target.pose.orientation.y, g.target.pose.orientation.z, g.target.pose.orientation.w = q
@@ -389,22 +388,15 @@ class RealIO(PlanInspector):
                 finally:
                     self.active_orientation_xyzw=previous
 
-    def precheck(self, config):
+    def precheck(self):
         if not self.prechecked or not self.at_home:
             raise RuntimeError('startup open and formal Home must complete before pick precheck')
-        from chess_robot_tasks.demo import execution_blockers
-        blockers = execution_blockers(config)
-        if blockers:
-            raise RuntimeError('; '.join(blockers))
         self.stopped(); self.check_parameters()
         if not self.client.wait_for_server(timeout_sec=5) or not self.grip_client.wait_for_server(timeout_sec=5):
             raise RuntimeError('existing arm/gripper Action unavailable')
         s = self.gripper_state(idle=True)
         if s.object_detected or s.grip_status != 1:
             raise RuntimeError('initial gripper object state is not empty')
-        if config.get('calibration_mode')!='supervised_flat_table':
-            self.confirm('WORKSPACE', stack_xy_m=config['stack_xy_m'],
-                         requirements='exclusive control; empty bare-table support; source and stack envelopes/exit clear')
         self.commissioned=True
 
     def scan(self, force_fresh=False, on_view=None):
@@ -585,7 +577,7 @@ class RealIO(PlanInspector):
         return result
 
     def recheck_unlocated_scan_targets(self, scan, directory):
-        from chess_robot_tasks.demo import complete_detection,qualified_scene_window,qualified_row_observation,ObservationUnavailable,distance,excluded_target
+        from chess_robot_tasks.demo import complete_detection,qualified_row_observation,ObservationUnavailable,distance,excluded_target
         limit=self.demo.get('active_observation',{}).get('scan_rechecks',0)
         if not limit:
             return
@@ -597,9 +589,7 @@ class RealIO(PlanInspector):
         for view in views:
             if not view.get('unlocated_observations'):
                 continue
-            stem=view['view_id']+('-retry'+str(view['attempt']) if view.get('attempt') else '')
-            for line in (directory/(stem+'-scene.jsonl')).read_text().splitlines():
-                frame=json.loads(line)
+            for frame in view_frames(directory, view):
                 for detection in frame['detections']:
                     box=detection.get('box_xyxy')
                     if complete_detection(detection) or box is None:
@@ -750,9 +740,7 @@ class RealIO(PlanInspector):
         g.target.header.frame_id = 'base_link'
         g.target.header.stamp = self.n.get_clock().now().to_msg()
         if operation != 'HOME':
-            p = list(xyz)
-            if operation in ('PREGRASP','RETREAT'):
-                p[2] -= self.approach_clearance_m
+            p = self.target_position(operation, xyz)
             g.target.pose.position.x,g.target.pose.position.y,g.target.pose.position.z = p
             q = getattr(self,'active_orientation_xyzw',self.demo['orientation_xyzw'])
             g.target.pose.orientation.x,g.target.pose.orientation.y,g.target.pose.orientation.z,g.target.pose.orientation.w = q
@@ -1153,9 +1141,7 @@ class RealIO(PlanInspector):
         self.last_placement_stamp=self.now()
 
     def restore_row_held(self, record):
-        from chess_robot_tasks.demo import execution_blockers,qualified_scene_window
-        blockers=execution_blockers(self.demo)
-        if blockers:raise RuntimeError('; '.join(blockers))
+        from chess_robot_tasks.demo import qualified_scene_window
         previous=record['previous']
         current,_,_=self.stopped();old=record['transfer_endpoint']['pose']
         old_xyz=np.array([old['position'][k] for k in ('x','y','z')])
@@ -1798,7 +1784,11 @@ class RealIO(PlanInspector):
 
 
 def execute(config, out):
-    from chess_robot_tasks.demo import Demo,RowDemo
+    from chess_robot_tasks.demo import Demo,RowDemo,execution_blockers
+    # 首次启动和续作都会在扫描前操作设备，须先应用同一组执行条件。
+    blockers = execution_blockers(config)
+    if blockers:
+        raise RuntimeError('; '.join(blockers))
     rclpy.init();io=RealIO(config,out)
     def interrupt(*_): io.abort=True
     signal.signal(signal.SIGINT,interrupt);signal.signal(signal.SIGTERM,interrupt)
@@ -1889,7 +1879,7 @@ def observe_alignment(config,scan,out):
         # window rather than the scanner's coarse three-frame inventory.
         io.c=dict(io.c,sampling_mode='stable_window',collection_s=3.)
         io.collect(view)
-        frames=[json.loads(line) for line in (out/(view['id']+'-scene.jsonl')).read_text().splitlines()]
+        frames=view_frames(out, io.report['views'][-1])
         measured=qualified_target(config,seed,frames)
         p=measured['base_surface_center_m']
         hover=[p[0],p[1],max(view['tcp_position_m'][2],p[2]+.100)]

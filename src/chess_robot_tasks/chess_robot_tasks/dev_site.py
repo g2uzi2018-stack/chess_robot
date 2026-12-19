@@ -180,7 +180,6 @@ def operate(args):
             commands(Path(directory))
         print("Development packages, guard, camera and model assets available. Active units:", list(active))
         print("Default row speedups:", speedups)
-    if args.command == "check":
         if CORE_ROLES.issubset(active):
             graph_ready(require_guarded_move=guarded_move)
         return

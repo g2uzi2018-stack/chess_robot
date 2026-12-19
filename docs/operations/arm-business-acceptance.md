@@ -4,6 +4,7 @@
 
 1. **日常与专用工具**
    - 日常启动/停稳存档见[机械臂操作](arm-quickstart.md)；本页为专用验收脚本的流程和历史批次迁移。
+   - `tools/analysis/business_node_acceptance.py` 和 `business_workspace_explorer.py` 从 `install/dev/chess_robot_arm/lib/chess_robot_arm/arm_node` 启动业务节点。构建后先 `source tools/env.sh`，这两个工具都要求 `ROS_DOMAIN_ID=96 ROS_LOCALHOST_ONLY=1`。
    - 运动统一经 `/arm/move` → Planner → 厂家FK/IK（正/逆运动学）→ 几何/扭转检查 → Executor → ServoJ。
    - 维护MovJ绕开业务检查，不参与本流程；到Home不清零扭转。
 2. **当前现场与模板**

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """One explicitly approved empty-gripper table-contact-profile observation."""
-import argparse,hashlib,json,math,time
+import argparse,json,math,time
 from pathlib import Path
 import numpy as np
 import rclpy
@@ -50,7 +50,7 @@ def main():
             raise RuntimeError('start changed while SDK planned')
         goal=MoveArm.Goal();goal.operation=getattr(goal,op);goal.profile='table_contact';goal.plan_only=False
         goal.target.header.frame_id='base_link';goal.target.header.stamp=io.n.get_clock().now().to_msg()
-        goal.target.pose.position.x,goal.target.pose.position.y,goal.target.pose.position.z=target
+        goal.target.pose.position.x,goal.target.pose.position.y,goal.target.pose.position.z=io.target_position(op,target)
         q=cfg['orientation_xyzw'];goal.target.pose.orientation.x,goal.target.pose.orientation.y,goal.target.pose.orientation.z,goal.target.pose.orientation.w=q
         io.pending=io.client.send_goal_async(goal);io.goal=io.wait(io.pending,8);io.pending=None
         if not io.goal.accepted:raise RuntimeError('physical observation goal rejected')

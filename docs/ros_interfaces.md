@@ -2,7 +2,7 @@
 
 本页描述 Jetson **工作区源码**的默认接口；现场冻结服务可能采用不同实现。字段以接口源文件为准。
 全部自定义类型由 `chess_robot_interface` 提供。通信双方须使用一致的类型名称；现场旧类型不能与开发版本直接混用，切换时需同步重建和更新相关节点。
-默认业务 domain 由启动入口设置为 90；localhost 设置为 1。固定绝对话题名不会随节点 namespace 自动改变；适配时用明确 remap。
+`tools/env.sh` 默认使用 `ROS_DOMAIN_ID=90`、`ROS_LOCALHOST_ONLY=1`。`run_once.sh` 固定使用 domain 90，`run_dev_site.sh` 固定使用 domain 92，两者都只用本机通信。固定绝对话题名不会随节点 namespace 自动改变；适配时用明确 remap。
 
 ## 1 节点和启动入口
 
@@ -18,7 +18,7 @@
 | `/xiangqi_scan_controller` | chess_robot_tasks；观察点扫描调度 | `ros2 run chess_robot_tasks scan_controller --config <JSON> --output <新目录>` |
 | `/xiangqi_pick_stack_controller` | chess_robot_tasks；抓放、排一行及准备流程使用的 ROS 客户端 | `ros2 run chess_robot_tasks pick_stack ...` 或包 scripts/run_speed_demo.sh |
 | `/panel_node` | chess_robot_panel；网页设备控制 | panel.launch.py；manual_panel.launch.py 还启动真实只读夹爪；enable_control 控制手动操作或只读展示 |
-| `/chess_robot_handeye` | chess_robot_handeye；标定采样、求解、验证 | handeye.launch.py；模板默认 validate，无 ROS I/O |
+| `/chess_robot_handeye` | chess_robot_handeye；标定采样、求解、验证 | `ros2 launch chess_robot_handeye handeye.launch.py config_file:=/绝对路径/配置.yaml`，模板默认 validate，无 ROS I/O |
 
 模型包、接口包和扭转库不要求各自启动节点。chess_robot_validation 是按需只读/仿真诊断工具包，入口见其 README；不会随业务启动自动运行。
 
@@ -43,6 +43,7 @@
 反馈时效由 feedback.freshness_s 判定，扭转历史连续性由 reference.max_feedback_gap_s 与 Tracker 步长判定。执行中非 5/7 模式触发 Stop 收尾；Stop 闭锁或命令会话故障在空闲、新鲜低速 mode 4/5 实测持续 tolerances.dwell_s 后自动解除，不重发旧动作。
 
 arm 的 `test_fixture=true` 会把上述 `/arm/` 前缀改为 `/simulation/arm/`。运动长度 m、角度 rad，TCP 位于 base_link，四元数按 XYZW。
+`MoveArm` 的 `PREGRASP` 和 `RETREAT` 实际终点 Z 为 `target.z + approach_clearance_m`，`DESCEND` 直接使用 `target.z`。扫描与抓放工具按期望 TCP 终点换算，试算和执行使用同一规则。
 夹爪命令结果不明时保持该结果，空闲轮询两次取得新鲜有效、未运动反馈后自动恢复接单。面板使用最新 ArmState 与关节位置，默认 low 档；设备执行互斥，面板未知结果可由迟到结果或持续 2 s 新鲜空闲反馈解除。
 机械臂和夹爪状态使用可靠 Topic；具体队列、周期和配置入口见 node.cpp 与包内 config。实体驱动的通信、拒绝和恢复条件见对应驱动和配置说明。
 
