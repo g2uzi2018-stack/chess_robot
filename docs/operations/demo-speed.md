@@ -14,15 +14,33 @@ bash src/chess_robot_tasks/scripts/run_dev_site.sh start
 bash src/chess_robot_tasks/scripts/run_dev_site.sh row --no-unobserved-motion
 ```
 
-`start` 拉起独立的用户服务，相机使用安装配置的手动曝光，夹爪启用真实 TCP 透传命令，网页使用回环地址 8088、8089，预览、叠加渲染和面板为可选服务，启动异常只记警告。机械臂启动时使用显式恢复，业务由 `row` 发起。它先调用 `startup prepare` 检查停稳反馈、恢复参考，按需使能、初始化并张开夹爪、回 Home，再按 `config/pick/demo.row.live.json` 扫描、抓放并复核。若已经有有效参考，可省略停机历史声明。请按当前现场事实传入声明。
+`start` 拉起独立的用户服务，相机使用安装配置的手动曝光，夹爪启用真实 TCP 透传命令，网页使用回环地址 8088、8089，预览、叠加渲染和象棋控制台为可选服务，启动异常只记警告。机械臂启动时使用显式恢复，业务由 `row` 发起。它先调用 `startup prepare` 检查停稳反馈、恢复参考，按需使能、初始化夹爪，空爪低位时先竖直撤离，再张开夹爪、回 Home，再按 `config/pick/demo.row.live.json` 扫描、抓放并复核。若已经有有效参考，可省略停机历史声明。请按当前现场事实传入声明。
 
 使能阶段若报 `Control Mode Is Not Tcp`，可在机械臂下使能、停稳后从 Jetson 远程切换。先交接控制连接，待 `RequestControl()` 成功并读回 `0,{4},RobotMode();`，再按上面的启动步骤运行。若同时出现 `checkpoint is dirty`，仍须单独处理停姿存档。[TCP 控制模式切换](arm-maintenance.md#requestcontrol)
 
+### 开发栈任务入口
+
+| run_dev_site.sh 子命令 | 行为 |
+| --- | --- |
+| check / start | 核对安装和资产 / 启动开发栈及本机象棋控制台 |
+| row [--force] | 既有五子摆线，按需强制回程 |
+| home / force-home | 恢复参考回 Home / 现场监督下独立重建参考回 Home；force-home 与 row --force 一样先补起缺失单元 |
+| scan / calibrate | 扫描工作区 / 四车标定棋盘 |
+| setup | 复位标准开局 |
+| game-start [--robot-side red\|black] | 核对开局并建立人机棋局；身份未识别时经目视确认可加 --accept-unverified-identity |
+| game-turn | 扫描推断人走棋、机器人走棋或恢复未完成走法 |
+| shutdown | 准备空爪、回 Home，停稳后停止服务 |
+
+实体任务可加 `--no-follow`，输出 unit 和 log 的 JSON 后返回。启动机械臂时按生效关节速度和加速度上限生成 runs 中的 speed-profiles.yaml，五档各取最小轴限值的 1/5～5/5。棋盘任务通过 `--speed-level 1..5` 选择，默认二档；扫描、高空与 Home 使用所选档，接触段仍为 table_contact，准备与摆线仍为 roundtrip_low。若驱动没有加载五档，正常停机后用 start 重启。
+
+控制台和 CLI 使用同一实体任务互斥入口。任务单元 KillMode=control-group，停止上限 90 s，停止信号送达执行进程；退出码及任务结果以批次文件为准。网页操作见[象棋控制台](web-panels.md)。
+
 ### 现场监督的强制回 Home 启动
 
-操作者确认夹爪空、整段关节回程畅通，腕部线缆允许回到标定零位，人员已离开运动区且实体急停有人值守时，可直接启动五子摆线。
+操作者确认夹爪空、整段关节回程畅通，腕部线缆允许回到标定零位，人员已离开运动区且实体急停有人值守时，可独立强制回 Home 或直接启动五子摆线。
 
 ```bash
+bash src/chess_robot_tasks/scripts/run_dev_site.sh force-home
 bash src/chess_robot_tasks/scripts/run_dev_site.sh row --force
 ```
 
@@ -30,7 +48,7 @@ bash src/chess_robot_tasks/scripts/run_dev_site.sh row --force
 
 历史检查点在 `runs/demo_startup_*/previous-arm-checkpoint.save` 归档。发出直接回程时，同目录保留 `direct-home-feedback.csv`。驱动接回控制后，以新鲜六轴反馈核对 Home 和开发标定参考，最大关节偏差须在 0.0005 rad 内。新参考初始化成功，且驱动反馈空闲、参考有效、连续停稳后才开始扫描和抓放。回程结果不明会终止本次业务。日常摆线沿用已有参考时省略 `--force`。
 
-启动时会打印 `runs/dev-site-*` 目录。各节点的标准输出和错误写入其中的 `arm.log`、`gripper.log`、`vision.log`、`perception.log`、`renderer.log`、`panel.log` 和 `preview.log`。
+启动时会打印 `runs/dev-site-*` 目录。各节点的标准输出和错误写入其中的 `arm.log`、`gripper.log`、`vision.log`、`perception.log`、`renderer.log`、`console.log` 和 `preview.log`。
 
 机械臂加载现场 `.runtime/arm.yaml`、根 Home、开发历史基准、桌面接触参数、`runs/row_lower_1mm_20261105_01/guard2.override.yaml` 和演示速度配置。现场配置中的 URDF 路径应指向当前安装模型；入口按实际 Action 和 Topic 就绪情况启动任务。驱动按当前模型、历史基准相位和实测端点维护唯一的 `.runtime/arm-checkpoint.save`。识别引擎和推理库路径来自 `config/pick/dev_site.yaml`，实际文件须存在。现场冻结服务继续保留原入口。
 

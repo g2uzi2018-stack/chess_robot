@@ -165,6 +165,7 @@ def prepare_devices(io, attested, force=False):
     if io.gripper_state(idle=True).object_detected:
         raise RuntimeError('夹爪仍检测到物体；不执行新业务')
     if io.gripper.position_raw<995:
+        io.leave_contact_region()
         stage(io,'OPEN_EMPTY_GRIPPER')
         io.open_empty()
     _,joint,_=io.stopped()
@@ -175,7 +176,7 @@ def prepare_devices(io, attested, force=False):
 
 
 def report_speeds(io):
-    names=['profiles.roundtrip_low.speed_rad_s','profiles.table_contact.speed_rad_s',
+    names=['profiles.names','profiles.roundtrip_low.speed_rad_s','profiles.table_contact.speed_rad_s',
            'profiles.roundtrip_low.acceleration_rad_s2','profiles.table_contact.acceleration_rad_s2',
            'servo.ack_timeout_s','servo.max_pending','servo.aheadtime','servo.gain',
            'servo.command_time_s','sampling.period_s']
@@ -198,12 +199,12 @@ def wait_shutdown_ready(io):
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('mode',choices=('prepare','before-restart','vertical'))
-    parser.add_argument('--force',action='store_true',help='由开发版 row 监督执行独立回程并重建参考')
+    parser.add_argument('--force',action='store_true',help='由开发版任务监督执行独立回程并重建参考')
     parser.add_argument('--no-unobserved-motion',action='store_true',
                         help='确认停机或断电期间没有手动拖动、碰撞等未观测运动')
     args=parser.parse_args()
     if args.force and args.mode!='prepare':
-        parser.error('--force is only supported by row preparation')
+        parser.error('--force is only supported by preparation')
     config=json.loads(Path('config/pick/demo.row.live.json').read_text())
     out=Path('runs')/('demo_startup_'+str(time.time_ns()));out.mkdir()
     rclpy.init();io=RealIO(config,out)

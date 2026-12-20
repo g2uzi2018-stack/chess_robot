@@ -4,6 +4,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -12,7 +13,7 @@ import time
 import yaml
 from ament_index_python.packages import get_package_share_directory
 from chess_robot_tasks.demo import ROW_SPEEDUPS
-from chess_robot_tasks.dev_site_assets import inference_environment
+from chess_robot_tasks.dev_site_assets import inference_environment, speed_profile_params
 
 
 ROOT = Path(os.environ["CHESS_ROBOT_ROOT"])
@@ -22,10 +23,11 @@ DEV_TWIST_REFERENCE = "config/arm/twist_reference.dev.yaml"
 ARM_CONFIG = (".runtime/arm.yaml", "config/arm/home.yaml", DEV_TWIST_REFERENCE,
               "config/arm/table-contact-profile.candidate.yaml",
               "runs/row_lower_1mm_20261105_01/guard2.override.yaml", "config/arm/demo-speed.yaml")
-ROLES = ("vision", "preview", "perception", "renderer", "gripper", "panel", "arm")
-PHYSICAL_TASKS = ("row", "opening-scan", "opening", "shutdown")
+ROLES = ("vision", "preview", "perception", "renderer", "gripper", "console", "panel", "arm")
+PHYSICAL_TASKS = ("row", "shutdown", "home", "force-home", "scan", "calibrate", "setup", "game-start", "game-turn")
+BOARD_TASKS = PHYSICAL_TASKS[4:]
 CHECKPOINT = ROOT / ".runtime/arm-checkpoint.save"
-OPTIONAL_ROLES = {"preview", "renderer", "panel"}
+OPTIONAL_ROLES = {"preview", "renderer", "console", "panel"}
 CORE_ROLES = set(ROLES) - OPTIONAL_ROLES
 
 
@@ -41,9 +43,9 @@ def active_units():
     active = set()
     for role in (*ROLES, *PHYSICAL_TASKS):
         out = subprocess.check_output(["systemctl", "--user", "show", unit(role),
-                                      "-p", "ActiveState,Transient"], text=True)
+                                      "-p", "ActiveState,Transient"], text=True, stderr=subprocess.PIPE)
         fields = dict(line.split("=", 1) for line in out.splitlines())
-        if fields["ActiveState"] == "active" and fields["Transient"] == "yes":
+        if fields["ActiveState"] in ("active", "activating", "deactivating", "reloading") and fields["Transient"] == "yes":
             active.add(role)
     return active
 
@@ -83,6 +85,14 @@ def commands(run, roles=ROLES):
             if not path.is_file():
                 raise FileNotFoundError(path)
             arm.extend(["--params-file", str(path)])
+        try:
+            scan_profile = json.loads((ROOT / "config/scan/scan.site.json").read_text())["profile"]
+            profiles = speed_profile_params([(ROOT / name).read_text() for name in ARM_CONFIG], scan_profile)
+            speed_file = run / "speed-profiles.yaml"
+            speed_file.write_text(yaml.safe_dump(profiles))
+            arm.extend(["--params-file", str(speed_file)])
+        except KeyError as error:
+            print(f"WARNING: 五档速度缺少参数 {error}", file=sys.stderr)
         # 使用当前安装的模型；存档不绑定 URDF 文件字节。
         urdf = share("description") / "urdf/nova5_with_ag95.urdf"
         for override in (f"urdf_file:={urdf}", f"checkpoint.file:={CHECKPOINT}",
@@ -107,8 +117,10 @@ def commands(run, roles=ROLES):
                 preview_path = run / "channels.yaml"
                 preview_path.write_text(yaml.safe_dump(preview, allow_unicode=True))
                 plans[role] = (node("preview", params=[f"config_file:={preview_path}"]), env)
+            elif role == "console":
+                plans[role] = ([sys.executable, "-m", "chess_robot_tasks.console"], env)
             elif role == "panel":
-                plans[role] = (node("panel", "panel.yaml", ["bind_address:=127.0.0.1", "enable_control:=false"]), env)
+                continue
             else:
                 plans[role] = (["/bin/bash", str(scripts / "start_tracking_renderer.sh")], env)
         except (OSError, RuntimeError, ValueError, LookupError, yaml.YAMLError) as error:
@@ -118,10 +130,11 @@ def commands(run, roles=ROLES):
 
 def launch(role, command, env, output=None):
     # env -i prevents a stale environment in the systemd user manager selecting other drivers.
-    kill_mode = 'control-group' if role == 'row' and '--force' in command else 'mixed'
+    kill_mode = 'control-group' if role in PHYSICAL_TASKS else 'mixed'
+    stop_timeout = '90s' if role in PHYSICAL_TASKS else '45s'
     args = ["systemd-run", "--user", "--collect", "--service-type=exec", "--unit", unit(role),
             "--description", unit_description(role), "--working-directory", str(ROOT),
-            "--property=Restart=no", f"--property=KillMode={kill_mode}", "--property=TimeoutStopSec=45s"]
+            "--property=Restart=no", f"--property=KillMode={kill_mode}", f"--property=TimeoutStopSec={stop_timeout}"]
     if output:
         args.extend([f"--property=StandardOutput=append:{output}", "--property=StandardError=inherit"])
     subprocess.run([*args, "/usr/bin/env", "-i", *(f"{k}={v}" for k, v in env.items()), *command], check=True)
@@ -185,8 +198,11 @@ def operate(args):
         return
     if any(role in active for role in PHYSICAL_TASKS):
         raise RuntimeError("A physical task is already active: " + str(list(active)))
-    if args.command == "start" or (args.command == 'row' and args.force):
-        missing = [role for role in ROLES if role not in active]
+    # 强制回 Home 与 row --force 一样先补起缺失单元（含因存档不符退出的机械臂驱动）。
+    if args.command in ("start", "force-home") or (args.command == 'row' and args.force):
+        if "panel" in active:
+            print("WARNING: 旧 panel 服务可能占用 8089；正常停机后重启开发栈", file=sys.stderr)
+        missing = [role for role in ROLES if role not in active and role != "panel"]
         if missing:
             run = Path(tempfile.mkdtemp(prefix="dev-site-", dir=ROOT / "runs"))
             plans = commands(run, missing)
@@ -202,7 +218,7 @@ def operate(args):
                     print(f"WARNING: {role}: {error}", file=sys.stderr)
         graph_ready(require_guarded_move=guarded_move)
         running=active_units()
-        for role in OPTIONAL_ROLES-running:
+        for role in OPTIONAL_ROLES-running-{"panel"}:
             print(f"WARNING: {role} is unavailable", file=sys.stderr)
         if not CORE_ROLES.issubset(running):
             raise RuntimeError("A development unit exited; inspect its runs/dev-site-*/<role>.log")
@@ -221,12 +237,22 @@ def operate(args):
     flags = ["--no-unobserved-motion"] if args.no_unobserved_motion else []
     if args.command == 'row' and args.force:
         flags.append('--force')
+    if args.command in BOARD_TASKS:
+        flags.extend(["--speed-level", str(args.speed_level)])
+        if args.command == "game-start":
+            if args.robot_side:
+                flags.extend(["--robot-side", args.robot_side])
+            if args.accept_unverified_identity:
+                flags.append("--accept-unverified-identity")
     for speedup in speedups:
         flags.extend(['--speedup', speedup])
     launch(args.command, [sys.executable, "-m", "chess_robot_tasks.dev_site", "_task",
                           args.command, str(logdir), *flags],
            os.environ, log)
-    print(f"{unit(args.command)} started. Log: {log}", flush=True)
+    if args.no_follow:
+        print(json.dumps(dict(unit=unit(args.command), log=str(log))), flush=True)
+    else:
+        print(f"{unit(args.command)} started. Log: {log}", flush=True)
     return log
 
 
@@ -243,12 +269,13 @@ def direct_row_home(out, inspect_start, check_interrupt):
     with lock.open('a') as stream:
         fcntl.flock(stream,fcntl.LOCK_EX)
         active = active_units()
-        if 'arm' not in active or active.intersection(PHYSICAL_TASKS) != {'row'} or not in_task_unit('row'):
-            raise RuntimeError('强制回 Home 需要摆线任务独占开发控制器')
+        tasks = active.intersection(PHYSICAL_TASKS)
+        if 'arm' not in active or tasks not in ({'row'}, {'force-home'}) or not in_task_unit(next(iter(tasks))):
+            raise RuntimeError('强制回 Home 需要 row 或 force-home 任务独占开发控制器')
         arm_command, arm_env = commands(out, ('arm',))['arm']
         move_needed = inspect_start()
-        subprocess.run(['systemctl','--user','stop',unit('arm')],check=True)
         try:
+            subprocess.run(['systemctl','--user','stop',unit('arm')],check=True)
             check_interrupt()
             subprocess.run(['bash','tools/arm/arm_prepare.sh','--request-tcp','--no-clear','--apply'],check=True)
             # A direct controller move is outside the business driver's feedback history.
@@ -269,40 +296,72 @@ def direct_row_home(out, inspect_start, check_interrupt):
                 subprocess.run(['bash','tools/arm/arm_home.sh','--execute','--record-feedback',
                                 str(out/'direct-home-feedback.csv')],check=True)
         finally:
-            launch('arm',arm_command,arm_env,output=out/'restarted-arm.log')
+            if 'arm' not in active_units():
+                launch('arm',arm_command,arm_env,output=out/'restarted-arm.log')
 
 
 def run_task(args):
-    if args.role not in active_units() or not in_task_unit(args.role):
-        raise RuntimeError("Expected a supervised task")
-    flags = ["--no-unobserved-motion"] if args.no_unobserved_motion else []
-    if args.force:
-        if args.role != 'row':
-            raise ValueError('--force only applies to a new row task')
-        flags.append('--force')
+    stop_requested = False
+
+    def stop(*_):
+        nonlocal stop_requested
+        stop_requested = True
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
     rc = 1
     try:
-        mode = "prepare" if args.role == "row" else "before-restart"
+        if args.role not in active_units() or not in_task_unit(args.role):
+            raise RuntimeError("Expected a supervised task")
+        flags = ["--no-unobserved-motion"] if args.no_unobserved_motion else []
+        if args.force:
+            if args.role != 'row':
+                raise ValueError('--force only applies to a new row task')
+            flags.append('--force')
+        if args.role == "force-home":
+            flags.append("--force")
+        if stop_requested:
+            rc = 130
+            raise SystemExit(rc)
+        mode = "before-restart" if args.role == "shutdown" else "prepare"
         subprocess.run([sys.executable, "-m", "chess_robot_tasks.startup", mode, *flags], check=True)
+        if stop_requested:
+            rc = 130
+            raise SystemExit(rc)
         if args.role == "row":
             speedups = [arg for speedup in args.speedup for arg in ('--speedup', speedup)]
             subprocess.run([sys.executable, "-m", "chess_robot_tasks.demo", "--config", "config/pick/demo.row.live.json",
                             "--execute",
                             "--output", str(args.logdir / "row"), *speedups], check=True)
             require_complete_row(args.logdir / "row/run-result.json")
-        else:
-            finish_shutdown()
-        rc = 0
+        elif args.role in BOARD_TASKS:
+            body = [sys.executable, "-m", "chess_robot_tasks.board_tasks", args.role,
+                    "--output", str(args.logdir / "task"), "--speed-level", str(args.speed_level)]
+            if args.robot_side:
+                body.extend(["--robot-side", args.robot_side])
+            if args.accept_unverified_identity:
+                body.append("--accept-unverified-identity")
+            subprocess.run(body, check=True)
+        elif args.role == "shutdown":
+            finish_shutdown(lambda: stop_requested)
+        rc = 130 if stop_requested else 0
+        if rc:
+            raise SystemExit(rc)
     except subprocess.CalledProcessError as error:
         rc = error.returncode if error.returncode > 0 else 128 - error.returncode
         raise
     finally:
-        (args.logdir / "exit-code").write_text(f"{rc}\n")
+        # 原子发布退出码，以便控制台读取已完成批次。
+        temporary = args.logdir / "exit-code.tmp"
+        temporary.write_text(f"{rc}\n")
+        temporary.replace(args.logdir / "exit-code")
 
 
-def finish_shutdown():
+def finish_shutdown(stop_requested):
     subprocess.run(["systemctl", "--user", "stop", unit("arm")], check=True)
     for role in reversed(ROLES[:-1]):
+        if stop_requested():
+            return
         if role in active_units():
             try:
                 subprocess.run(["systemctl", "--user", "stop", unit(role)], check=True)
@@ -310,22 +369,30 @@ def finish_shutdown():
                 if role not in OPTIONAL_ROLES:
                     raise
                 print(f"WARNING: {role}: {error}", file=sys.stderr)
-    print("SHUTDOWN_COMPLETE：驱动已停止，停稳状态见启动报告。")
+    if not stop_requested():
+        print("SHUTDOWN_COMPLETE：驱动已停止，停稳状态见启动报告。")
 
 
 def main():
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("check", "start", "row", "shutdown", "_task"):
+    for name in ("check", "start", *PHYSICAL_TASKS, "_task"):
         cmd = sub.add_parser(name)
         if name in (*PHYSICAL_TASKS, "_task"):
             cmd.add_argument("--no-unobserved-motion", action="store_true")
+        if name in PHYSICAL_TASKS:
+            cmd.add_argument("--no-follow", action="store_true")
+        if name in (*BOARD_TASKS, "_task"):
+            cmd.add_argument("--speed-level", type=int, choices=range(1, 6), default=2)
+        if name in ("game-start", "_task"):
+            cmd.add_argument("--robot-side", choices=("red", "black"))
+            cmd.add_argument("--accept-unverified-identity", action="store_true")
         if name in ("row", "_task"):
             cmd.add_argument('--force', action='store_true',
                              help='现场监督下独立回 Home 并重建参考后摆线；操作员确认空爪、整段回程畅通及腕部走线')
             cmd.add_argument('--speedup', choices=ROW_SPEEDUPS, action='append', default=[])
         if name == "_task":
-            cmd.add_argument("role", choices=("row", "shutdown"))
+            cmd.add_argument("role", choices=PHYSICAL_TASKS)
             cmd.add_argument("logdir", type=Path)
     args = parser.parse_args()
     if args.command == "_task":
@@ -335,7 +402,7 @@ def main():
     with lock.open("a") as stream:
         fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
         log = operate(args)
-    if log:
+    if log and not args.no_follow:
         # This SSH process only follows the log. The supervisor retains ownership of the physical task.
         pid = subprocess.check_output(["systemctl", "--user", "show", unit(args.command),
                                        "-p", "MainPID", "--value"], text=True).strip()

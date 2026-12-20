@@ -17,6 +17,7 @@
 | `/xiangqi_tracking_preview` | chess_robot_tracking_preview；识别结果叠加 | `ros2 run chess_robot_tracking_preview tracking_preview` |
 | `/xiangqi_scan_controller` | chess_robot_tasks；观察点扫描调度 | `ros2 run chess_robot_tasks scan_controller --config <JSON> --output <新目录>` |
 | `/xiangqi_pick_stack_controller` | chess_robot_tasks；抓放、排一行及准备流程使用的 ROS 客户端 | `ros2 run chess_robot_tasks pick_stack ...` 或包 scripts/run_speed_demo.sh |
+| `/xiangqi_console` | chess_robot_tasks；订阅机械臂与夹爪状态，HTTP 调度独立任务单元 | `run_dev_site.sh start`，回环 8089 |
 | `/panel_node` | chess_robot_panel；网页设备控制 | panel.launch.py；manual_panel.launch.py 还启动真实只读夹爪；enable_control 控制手动操作或只读展示 |
 | `/chess_robot_handeye` | chess_robot_handeye；标定采样、求解、验证 | `ros2 launch chess_robot_handeye handeye.launch.py config_file:=/绝对路径/配置.yaml`，模板默认 validate，无 ROS I/O |
 
@@ -82,12 +83,21 @@ vision 负责采集、校正和数据发布，不保存采样文件。preview �
 
 稳定窗口和快照规则见 [stable_observation.py](../src/chess_robot_perception/chess_robot_perception/stable_observation.py) 及 [观察说明](vision/stable-observation.md)。
 场景从机械臂参数服务读取 `tolerances.stationary_rad_s`，使用实测上报关节速度、0.6 s 成像等待及原姿态漂移要求。输出保留 `configuration_valid=true`、`stationary_generation`、`controller_epoch`（场景启动标识）及 `track_namespace`。
-扫描按所选 config/scan JSON 的观察点、确认和截止条件采样；任务读取驱动停稳容差，连续停稳后采图，短时反馈抖动清零计时与当前窗口；抓放按 config/pick JSON 调度，实际 arm/夹爪动作通过公开 Action。
+棋盘任务扫描按棋盘及持物高度下限通过 `/arm/move_guarded` 执行非 Home 观察点，原扫描和摆线入口仍按既有配置执行。扫描按所选 config/scan JSON 的观察点、确认和截止条件采样；任务读取驱动停稳容差，连续停稳后采图，短时反馈抖动清零计时与当前窗口；抓放按 config/pick JSON 调度，实际 arm/夹爪动作通过公开 Action。
 手眼的 Topic 和 Action 名通过 handeye 配置指定，abort 使用私有名 ~/abort，随节点实例名称变化。
 
 运行日志的位置、统计周期和异常汇总见 [日志说明](operations/logging.md)。日志输出调整不改变本页 Topic、消息、QoS 或业务处理频率。
 
-## 5 同步和核实
+## 5 开发栈棋盘任务
+
+`chess-robot-dev-<role>.service` 实体任务单元包括 row、shutdown、home、force-home、scan、calibrate、setup、game-start、game-turn；一次只运行一个，停止期间仍占用任务。控制台订阅 `/arm/state`、`/gripper/state` 并查询参数展示速度，HTTP 启停任务单元。任务使用已有 `/xiangqi_pick_stack_controller` 和 `/xiangqi_scan_controller` 客户端。
+
+- `state/board/board-pose.json`：四车标定的基座平面坐标、间距（m）、拟合残差和实测顶高。
+- `state/board/last-observation.json`：合并检测、ICCS 棋盘交点、盘外及歧义棋子。
+- `state/game/current.json`：ICCS 局面、轮次、走法、弃子槽及未完成机器人动作的 pre/mid/post 状态。
+- `state/console/settings.json`：速度档。每个棋盘任务在 `runs/dev-<role>-*/task/` 写 progress.json、result.json 及独立扫描目录。
+
+## 6 同步和核实
 
 节点新增、删除、改名、职责、接口语义、启动或交互条件变化时，同次更新本页与受影响的模块说明；内部修改仍须核对本页。
 使用 `ros2 node list`、`ros2 node info <节点>`、`ros2 topic list -t`、`ros2 topic info <话题> -v` 核对当前运行图。

@@ -371,7 +371,15 @@ class Controller:
         if self.stationary_sample() is None:
             self.stopped(timeout=max(0.,deadline-time.monotonic()))
         self.check_parameters()
-        g=MoveArm.Goal();g.operation=g.HOME if view['id']=='home' else g.PREGRASP;g.profile=self.c['profile'];g.plan_only=plan;g.target.header.frame_id='base_link';g.target.header.stamp=self.n.get_clock().now().to_msg()
+        client=self.client
+        if view['id']!='home' and 'min_tcp_z_m' in self.c:
+            from chess_robot_interface.action import MoveArmGuarded
+            client=self.guarded_scan_client
+            g=MoveArmGuarded.Goal()
+            g.min_tcp_z_m=self.c['min_tcp_z_m']
+        else:
+            g=MoveArm.Goal()
+        g.operation=g.HOME if view['id']=='home' else g.PREGRASP;g.profile=self.c['profile'];g.plan_only=plan;g.target.header.frame_id='base_link';g.target.header.stamp=self.n.get_clock().now().to_msg()
         if view['id']!='home':
             p=self.target_position('PREGRASP', view['tcp_position_m'])
             g.target.pose.position.x,g.target.pose.position.y,g.target.pose.position.z=p
@@ -382,7 +390,7 @@ class Controller:
         self.spin()
         if self.stationary_sample() is None:
             self.stopped(timeout=max(0.,deadline-time.monotonic()))
-        self.pending=self.client.send_goal_async(g);self.goal=self.wait(self.pending,8);self.pending=None
+        self.pending=client.send_goal_async(g);self.goal=self.wait(self.pending,8);self.pending=None
         if not self.goal.accepted:
             raise RuntimeError('arm rejected goal')
         self.terminal=self.goal.get_result_async()
@@ -476,6 +484,8 @@ class Controller:
         frame_qualified=not fresh_mode or (len(frames)>=self.c['min_fresh_qualified_frames'] and frame_current and (self.now()-frames[-1]['stamp_ns'])*1e-9<=.5)
         target_status=confirmation.status()
         qualified=frame_qualified and (not require_targets or target_status['requirement_met'])
+        for target in v['targets']:
+            target['attempt']=attempt  # 同一视点重采的目标与首采区分，供跨视点合并判重。
         v.update(attempt=attempt,sampling_requirement_met=qualified,frame_sampling_requirement_met=frame_qualified,
                  require_target_confirmation=require_targets,target_confirmation=target_status)
         if stationary_failure is not None:
@@ -504,6 +514,11 @@ class Controller:
             views=ordered_scan_views(self.c)
             if not self.client.wait_for_server(timeout_sec=5):
                 raise RuntimeError('arm action unavailable')
+            if 'min_tcp_z_m' in self.c:
+                from chess_robot_interface.action import MoveArmGuarded
+                self.guarded_scan_client=ActionClient(self.n,MoveArmGuarded,'/arm/move_guarded')
+                if not self.guarded_scan_client.wait_for_server(timeout_sec=5):
+                    raise RuntimeError('guarded scan requires /arm/move_guarded')
             self.stopped();self.check_parameters()
             # Require live camera/scene before initiating any physical motion.
             deadline=time.monotonic()+5
@@ -539,7 +554,11 @@ class Controller:
             self.report.update(ended_ns=self.now(),target_hypotheses=self.ledger.targets,unique_physical_target_count=None,physical_coverage_fraction=None)
             write(self.out/'scan-result.json',self.report)
             self.result_pub.publish(String(data=json.dumps(dict(scan_id=self.report['scan_id'],status=self.report['status'],result_file=str(self.out/'scan-result.json'),motion_ready=False,grasp_ready=False))))
-            self.close_events();self.client.destroy();self.n.destroy_node()
+            self.close_events()
+            self.client.destroy()
+            if hasattr(self,'guarded_scan_client'):
+                self.guarded_scan_client.destroy()
+            self.n.destroy_node()
         return self.report['status']!='FAULT'
 
 def main():

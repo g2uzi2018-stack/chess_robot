@@ -26,7 +26,8 @@ source tools/env.sh
 | 需求 | 入口 |
 | --- | --- |
 | 机械臂、Home、存档恢复 | [机械臂操作](docs/operations/arm-quickstart.md) |
-| 控制台与夹爪 | [网页操作](docs/operations/web-panels.md)；本机现场端口为图像 8088、控制台 8089 |
+| 象棋控制台 | 开发栈 `run_dev_site.sh start` 后打开 [本机控制台](http://127.0.0.1:8089)，标定、摆棋、人机对弈及停止任务，见[网页操作](docs/operations/web-panels.md) |
+| 现场设备与夹爪操作 | [网页操作](docs/operations/web-panels.md)；现场端口为图像 8088、控制台 8089 |
 | 扫描和抓放 | [任务包](src/chess_robot_tasks/README.md)、[抓放操作](docs/operations/pick-place.md) |
 | 演示、正常停机与恢复 | [演示操作](docs/operations/demo-speed.md) |
 | 感知与场景节点 | [感知包](src/chess_robot_perception/README.md) |

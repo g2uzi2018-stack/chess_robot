@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>象棋机器人控制台</title>
+<link rel="stylesheet" href="/style.css">
+<script defer src="/app.js"></script>
+</head>
+<body>
+<header>
+  <div><h1>象棋机器人</h1><span id="connection" class="status">HTTP 连接中</span></div>
+  <div class="device"><strong>机械臂</strong><span id="arm">等待反馈</span><small id="arm-detail"></small></div>
+  <div class="device"><strong>夹爪</strong><span id="gripper">等待反馈</span><small id="gripper-detail"></small></div>
+  <div class="device"><strong>当前任务</strong><span id="current-task">—</span><small id="stage"></small></div>
+</header>
+<main>
+  <section class="card stop-card">
+    <button id="stop" class="danger" disabled>停止任务（取消机械臂当前动作，不等于急停）</button>
+    <div id="notice" role="status"></div>
+  </section>
+  <section class="card board-card">
+    <div class="board-heading"><h2>棋盘</h2><span id="board-state">等待标定</span></div>
+    <div id="game-banner" hidden></div>
+    <svg id="board" viewBox="0 0 480 530" role="img" aria-label="中国象棋棋盘"></svg>
+    <div class="board-footer"><span id="turn">尚未开始棋局</span><span id="last-move"></span></div>
+    <div id="warnings"></div>
+  </section>
+  <aside>
+    <section class="card">
+      <h2>棋盘与棋局</h2>
+      <div class="buttons">
+        <button data-task="calibrate">标定棋盘</button>
+        <button data-task="setup">摆棋子</button>
+        <button id="start-game" class="primary">开始下棋</button>
+        <button id="game-turn" class="primary" disabled>我走完了</button>
+      </div>
+      <div class="buttons end-buttons"><button data-end="human_resigned" disabled>认输</button><button data-end="agreed_draw" disabled>和棋</button></div>
+    </section>
+    <section class="card">
+      <h2>机械臂任务</h2>
+      <div class="buttons">
+        <button data-task="scan">扫描工作区</button>
+        <button id="home">回Home</button>
+        <button id="force-home" class="wide">清理状态强制从Home开始</button>
+      </div>
+      <h3>扫描与高空移动速度</h3>
+      <div id="speed" class="segments" aria-label="速度档位"></div>
+      <p class="muted">下降、抬起使用 table_contact；准备流程使用 roundtrip_low。</p>
+    </section>
+    <section class="card">
+      <h2>棋盘与夹指测量</h2>
+      <dl id="measurements"></dl>
+      <p id="grip-state"></p>
+      <p class="muted">在 config/board/board.yaml 填写实测 open_raw、指体外侧半跨度（m）和内侧半间距（m）。</p>
+    </section>
+    <section class="card">
+      <h2>任务结果</h2>
+      <div id="result">暂无结果</div>
+      <pre id="log" aria-label="最近任务日志"></pre>
+    </section>
+  </aside>
+</main>
+<dialog id="dialog">
+  <form method="dialog">
+    <h2 id="dialog-title"></h2>
+    <div id="dialog-body"></div>
+    <div class="dialog-buttons"><button value="cancel">取消</button><button id="dialog-confirm" class="primary" value="confirm">确认</button></div>
+  </form>
+</dialog>
+</body>
+</html>

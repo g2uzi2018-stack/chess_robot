@@ -21,6 +21,13 @@ from rosidl_runtime_py.convert import message_to_ordereddict as convert
 from chess_robot_tasks.scan_controller import Controller, StationaryTimeout, write, stamp, position, view_frames
 
 
+def yawed_orientation(base_xyzw, yaw_deg):
+    angle=math.radians(yaw_deg)/2
+    ca,sa=math.cos(angle),math.sin(angle)
+    x,y,z,w=base_xyzw
+    return [ca*x-sa*y,ca*y+sa*x,ca*z+sa*w,ca*w-sa*z]
+
+
 class DirectRowPathRejected(RuntimeError):
     """A geometric rejection proved that the direct arm path was never sent."""
 
@@ -373,6 +380,9 @@ class RealIO(PlanInspector):
         self.gripper_move(self.demo['startup_open_raw'],False,
                           reuse_open='startup' in self.demo.get('row_speedups', []))
         self.report['startup_open_completed'] = True
+        self.leave_contact_region()
+
+    def leave_contact_region(self):
         # A low empty start must first leave the contact region vertically.
         if self.demo.get('calibration_mode')=='supervised_flat_table':
             arm=self.pair()[0]
@@ -399,7 +409,7 @@ class RealIO(PlanInspector):
             raise RuntimeError('initial gripper object state is not empty')
         self.commissioned=True
 
-    def scan(self, force_fresh=False, on_view=None):
+    def scan(self, force_fresh=False, on_view=None, directory_name=None, recheck_unlocated=True):
         if not self.commissioned:
             raise RuntimeError('physical scan requires completed pick precheck')
         if not self.at_home:
@@ -427,7 +437,7 @@ class RealIO(PlanInspector):
                 self.report['search_hint_max_age_s']=self.demo.get('search_hint_max_age_s',900)
                 return report
             self.report['expired_search_inventory_file']=inventory
-        directory=self.out/('scan-recheck' if force_fresh and (self.out/'scan').exists() else 'scan')
+        directory=self.out/(directory_name or ('scan-recheck' if force_fresh and (self.out/'scan').exists() else 'scan'))
         directory.mkdir()
         # Demo owns HOME_START; retain the scanner's final Home and all guards.
         scan_config = dict(self.c, initial_home=False)
@@ -502,7 +512,7 @@ class RealIO(PlanInspector):
                 '; no automatic Home recovery or pick')
         self.stopped()
         self.at_home=True
-        if on_view is None and self.demo.get('business_mode')=='row':
+        if recheck_unlocated and on_view is None and self.demo.get('business_mode')=='row':
             self.recheck_unlocated_scan_targets(scanner.report,directory)
         self.report.setdefault('scan_history',[]).append(dict(
             result_file=self.report['scan_result_file'],fresh_recheck=force_fresh))
@@ -682,10 +692,7 @@ class RealIO(PlanInspector):
         while self.pick_yaw_index<len(options):
             yaw=options[self.pick_yaw_index]
             self.pick_yaw_index+=1
-            angle=math.radians(yaw)/2
-            ca,sa=math.cos(angle),math.sin(angle)
-            x,y,z,w=base
-            orientation=[ca*x-sa*y,ca*y+sa*x,ca*z+sa*w,ca*w-sa*z]
+            orientation=yawed_orientation(base,yaw)
             previous=list(self.active_orientation_xyzw)
             state,joint,_=self.stopped()
             if self.gripper_state(idle=True).object_detected:
@@ -814,7 +821,7 @@ class RealIO(PlanInspector):
     def held_transfer_minimum(self):
         radius=.025
         top=self.demo['table_z_m']+(1 if self.demo.get('business_mode')=='row' else self.layers)*self.demo['piece_thickness_m']
-        return top+radius+.020
+        return top+getattr(self,'support_extra_m',0.)+radius+.020
 
     def check_held_transfer(self, plan):
         # Check the added piece, which is absent from the arm's fixed-tool hulls.
@@ -1116,10 +1123,10 @@ class RealIO(PlanInspector):
         self.receive_gripper(s)
         self.grip_goal=self.grip_terminal=None
 
-    def open_empty(self):
+    def open_empty(self, raw=None):
         if self.gripper_state(idle=True).object_detected:
             raise RuntimeError('unexpected object; refusing to open')
-        self.gripper_move(self.demo['measured']['open_raw'],False,
+        self.gripper_move(self.demo['measured']['open_raw'] if raw is None else raw,False,
                           reuse_open=self.commissioned and self.demo.get('business_mode')=='row')
 
     def grasp(self):
@@ -1135,9 +1142,9 @@ class RealIO(PlanInspector):
         self.gripper_state(held=True,idle=True)
         self.confirm('SUPPORT',layer,requirements='piece supported at the intended layer, still held; not suspended')
 
-    def release(self):
+    def release(self, raw=None):
         self.held=False  # A deliberate release is not interpreted as a drop.
-        self.gripper_move(self.demo['measured']['open_raw'],False)
+        self.gripper_move(self.demo['measured']['open_raw'] if raw is None else raw,False)
         self.last_placement_stamp=self.now()
 
     def restore_row_held(self, record):

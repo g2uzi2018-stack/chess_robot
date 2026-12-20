@@ -1,0 +1,19 @@
+# 棋盘任务使用的抓放高度、力、姿态和容差统一读取此文件。
+pick_config: config/pick/demo.row.live.json
+board:
+  river_ranks: 1.0  # 楚河宽度，单位为 rank 间距
+  calibration_max_residual_m: 0.005  # 最大车中心拟合残差，m，待现场确认
+  snap_radius_ratio: 0.4  # 交点吸附半径与最小间距之比
+  # 弃子坐标为棋盘网格坐标，现场确认位于裸桌面、扫描范围内且可达。
+  discard_squares: [[-2,0],[-2,1],[-2,2],[-2,3],[-2,4],[-2,5],[-2,6],[-2,7],[-2,8],[-2,9],
+                    [10,0],[10,1],[10,2],[10,3],[10,4],[10,5],[10,6],[10,7],[10,8],[10,9]]
+grip:
+  # 以下三项为空时拒绝棋盘抓放。跨度在 open_raw 下量取指尖向上约 30 mm 内的指体（更高部分下降时位于邻子顶面之上）。
+  open_raw: null  # 棋盘抓放缩小开度，raw，现场实测
+  finger_outer_half_span_m: null  # 指体外侧半跨度（两指外侧间距/2），m，现场实测
+  finger_inner_half_gap_m: null  # 指体内侧半间距（两指内侧间距/2），m，须 >= 棋子半径 + 下降容差
+engine:
+  time_limit_s: 3.0  # 搜索预算，s
+console:
+  bind_address: 127.0.0.1
+  port: 8089
